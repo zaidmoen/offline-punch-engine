@@ -1,0 +1,19 @@
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_DB: punch
+      POSTGRES_USER: punch_admin
+      POSTGRES_PASSWORD: punch_demo_admin_password
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - punch-data:/var/lib/postgresql/data
+      - ./apps/server/migrations:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U punch_admin -d punch"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+volumes:
+  punch-data:

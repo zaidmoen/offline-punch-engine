@@ -1,0 +1,21 @@
+BEGIN;
+CREATE TABLE locations(location_id TEXT PRIMARY KEY,tz TEXT NOT NULL,enrollment_secret_hash BYTEA NOT NULL);
+CREATE TABLE employees(employee_id TEXT,location_id TEXT REFERENCES locations,PRIMARY KEY(employee_id,location_id));
+CREATE TABLE installations(installation_id UUID PRIMARY KEY,location_id TEXT NOT NULL REFERENCES locations,ordinal BIGSERIAL UNIQUE,token_hash BYTEA NOT NULL,created_at TIMESTAMPTZ NOT NULL DEFAULT now(),retired_at TIMESTAMPTZ);
+CREATE TABLE punch_events(event_id UUID PRIMARY KEY,installation_id UUID NOT NULL REFERENCES installations,installation_ordinal BIGINT NOT NULL,seq INTEGER NOT NULL CHECK(seq>0),employee_id TEXT NOT NULL,location_id TEXT NOT NULL REFERENCES locations,type TEXT NOT NULL CHECK(type IN ('CLOCK_IN','CLOCK_OUT')),wall_time TIMESTAMPTZ NOT NULL,payload_hash BYTEA NOT NULL,received_at TIMESTAMPTZ NOT NULL DEFAULT now(),UNIQUE(installation_id,seq));
+CREATE INDEX punch_events_emp_order ON punch_events(location_id,employee_id,installation_ordinal,seq);
+CREATE TABLE attendance_records(record_id UUID PRIMARY KEY,employee_id TEXT NOT NULL,location_id TEXT NOT NULL REFERENCES locations,business_date DATE NOT NULL,clock_in TIMESTAMPTZ,clock_out TIMESTAMPTZ,status TEXT NOT NULL CHECK(status IN ('OPEN','CLOSED','ORPHAN_OUT')),flags JSONB NOT NULL DEFAULT '[]',version INT NOT NULL CHECK(version>0),updated_at TIMESTAMPTZ NOT NULL DEFAULT now());
+CREATE INDEX ar_loc_date ON attendance_records(location_id,business_date);
+CREATE INDEX ar_emp ON attendance_records(location_id,employee_id);
+CREATE INDEX ar_loc_open ON attendance_records(location_id,clock_in) WHERE clock_out IS NULL;
+CREATE INDEX ar_loc_closed ON attendance_records(location_id,clock_out);
+-- Demo role only. Replace credentials through a secrets manager in production.
+CREATE ROLE punch_app LOGIN PASSWORD 'punch_demo_app_password';
+GRANT USAGE ON SCHEMA public TO punch_app;
+GRANT SELECT ON locations,employees TO punch_app;
+GRANT SELECT,INSERT ON installations TO punch_app;
+GRANT USAGE,SELECT ON SEQUENCE installations_ordinal_seq TO punch_app;
+GRANT SELECT,INSERT ON punch_events TO punch_app;
+REVOKE UPDATE,DELETE,TRUNCATE ON punch_events FROM punch_app;
+GRANT SELECT,INSERT,UPDATE,DELETE ON attendance_records TO punch_app;
+COMMIT;

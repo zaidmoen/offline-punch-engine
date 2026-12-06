@@ -51,7 +51,10 @@ async function snapshot(c:PoolClient,i:Inst,now:Date,lookback:number){
      FROM attendance_records a WHERE a.location_id=$3 AND (a.business_date=w.day OR (a.clock_out IS NULL AND a.clock_in>=w.start-($4::double precision*interval '1 hour')) OR a.clock_out>=w.start)), '[]'::jsonb) AS records FROM w
   `,[now.toISOString(),i.tz,i.location_id,lookback]);
   const w=result.rows[0];
-  return SnapshotSchema.parse({locationId:i.location_id,businessDate:w.day,windowStart:w.start.toISOString(),windowEnd:w.end.toISOString(),generatedAt:now.toISOString(),records:w.records});
+  return SnapshotSchema.parse({locationId:i.location_id,businessDate:w.day,windowStart:w.start.toISOString(),windowEnd:w.end.toISOString(),generatedAt:now.toISOString(),records:w.records.map(value=>{
+    const r=value as {clockIn:string|null;clockOut:string|null};
+    return {...r,clockIn:r.clockIn?new Date(r.clockIn).toISOString():null,clockOut:r.clockOut?new Date(r.clockOut).toISOString():null};
+  })});
 }
 export async function syncInTransaction(c:PoolClient,request:SyncRequest,token:string,clock:()=>Date,lookback:number):Promise<SyncResponse>{
   // Authenticate before allowing an untrusted caller to acquire an installation lock.

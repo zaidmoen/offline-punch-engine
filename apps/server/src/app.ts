@@ -11,7 +11,8 @@ export function buildApp(pool:Pool,options:{clock?:()=>Date;lookbackHours?:numbe
   app.get("/health",async()=>{await pool.query("SELECT 1");return {ok:true};});
   app.setErrorHandler((err,_req,reply)=>{
     if(err instanceof ProtocolError)return reply.code(err.status).send({code:err.code,...(err.eventId?{eventId:err.eventId}:{})});
-    if(err.statusCode&&err.statusCode<500)return reply.code(err.statusCode).send({code:"INVALID_HTTP_REQUEST"});
+    const status=(err as {statusCode?:number}).statusCode;
+    if(status&&status<500)return reply.code(status).send({code:"INVALID_HTTP_REQUEST"});
     app.log.error(err);return reply.code(500).send({code:"INTERNAL_ERROR"});
   });
   app.post("/v1/installations",async(req,reply)=>{

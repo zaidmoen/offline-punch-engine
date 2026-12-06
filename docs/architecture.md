@@ -37,7 +37,7 @@ No AppSync, CRDTs, Kafka, event buses, vector clocks, custom WAL, incremental fe
 
 The original brief describes server-wins stale record edits. This alternative never submits record edits: it submits new immutable observations and replaces the local projection with server state. If direct version-conditional record edits are required, that is a separate API and conflict policy.
 
-Prototype stores the installation token in SQLite as described in the development schema; production must use platform secure credential storage and TLS. Docker credentials/enrollment secret are synthetic only; production needs strong enrollment secrets, access controls, rotation, HTTPS, rate limits, and retention policy. Physical device destruction, backup restoration, multi-device causal ordering, payroll truth, manager corrections, and semantic double-tap deduplication are excluded. Real hardware fsync/power-loss verification remains necessary.
+The tablet stores its bearer token in Expo SecureStore; SQLite contains only a token reference. The Node test adapter uses synthetic tokens in its SQLite fixture. Production requires TLS and verification of platform credential-storage behavior. Docker credentials/enrollment secret are synthetic only; production needs strong enrollment secrets, access controls, rotation, HTTPS, rate limits, and retention policy. Physical device destruction, backup restoration, multi-device causal ordering, payroll truth, manager corrections, and semantic double-tap deduplication are excluded. Real hardware fsync/power-loss verification remains necessary.
 
 ## Test scope
 

@@ -1,10 +1,13 @@
 import React,{useEffect,useRef,useState} from "react";
 import {ActivityIndicator,AppState,Pressable,SafeAreaView,ScrollView,StyleSheet,Text,TextInput,View} from "react-native";
 import NetInfo from "@react-native-community/netinfo";
+import * as SecureStore from "expo-secure-store";
 import {enroll,httpTransport,recordPunch,SyncWorker,view,type LocalStore} from "@offline/client-core";
 import {InstallationSchema,type PunchType} from "@offline/shared";
 import {openTabletStore} from "./src/expoSqliteStore";
-const BASE=process.env.EXPO_PUBLIC_API_URL??"http://10.0.2.2:3000";
+const BASE=(process.env.EXPO_PUBLIC_API_URL??"http://10.0.2.2:3000").replace(/\/$/,"");
+const TOKEN_KEY="punch-installation-token";
+const nativeTransport=httpTransport(BASE);
 let storePromise:Promise<LocalStore>|undefined;
 const open=()=>storePromise??=(openTabletStore());
 const format=(v:string|null)=>v?new Date(v).toLocaleString():"—";
@@ -25,7 +28,7 @@ export default function App(){
     let disposed=false,ready=false;
     void open().then(async s=>{
       if(disposed)return;store.current=s;
-      worker.current=new SyncWorker(s,httpTransport(BASE),100,undefined,()=>{if(!disposed)void refresh().catch(e=>setMessage(String(e)));});
+      worker.current=new SyncWorker(s,{async sync(req,token){const secret=token==="securestore:v1"?await SecureStore.getItemAsync(TOKEN_KEY):token;if(!secret)return {status:401,body:{code:"LOCAL_CREDENTIAL_MISSING"}};return nativeTransport.sync(req,secret);}},100,undefined,()=>{if(!disposed)void refresh().catch(e=>setMessage(String(e)));});
       const initial=await view(s);if(disposed)return;setData(initial);ready=initial.enrolled;
       if(ready&&AppState.currentState==="active")sync();
     }).catch(e=>setMessage("Storage initialization failed: "+String(e)));
@@ -42,7 +45,9 @@ export default function App(){
     try{
       const res=await fetch(BASE+"/v1/installations",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({locationId:location.trim(),deviceLabel:"Attendance tablet",enrollmentSecret:secret})});
       if(!res.ok)throw new Error("Enrollment rejected: "+res.status);
-      await enroll(store.current,InstallationSchema.parse(await res.json()));setSecret("");setMessage("Tablet enrolled");await refresh();sync();
+      const registered=InstallationSchema.parse(await res.json());
+      await SecureStore.setItemAsync(TOKEN_KEY,registered.token);
+      await enroll(store.current,{...registered,token:"securestore:v1"});setSecret("");setMessage("Tablet enrolled");await refresh();sync();
     }catch(e){setMessage(String(e));}finally{writing.current=false;setBusy(false);}
   }
   async function punch(type:PunchType){

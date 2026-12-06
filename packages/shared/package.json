@@ -1,0 +1,9 @@
+{
+  "name": "@offline/shared",
+  "private": true,
+  "type": "module",
+  "exports": "./src/index.ts",
+  "dependencies": {
+    "zod": "^3.24.0"
+  }
+}

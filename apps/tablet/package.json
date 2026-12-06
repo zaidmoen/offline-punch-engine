@@ -1,0 +1,24 @@
+{
+  "name": "@offline/tablet",
+  "private": true,
+  "main": "index.js",
+  "scripts": {
+    "start": "expo start",
+    "android": "expo start --android",
+    "ios": "expo start --ios"
+  },
+  "dependencies": {
+    "expo": "~53.0.0",
+    "react": "19.0.0",
+    "react-native": "0.79.5",
+    "expo-sqlite": "~15.2.14",
+    "react-native-get-random-values": "^1.11.0",
+    "@react-native-community/netinfo": "11.4.1",
+    "@offline/client-core": "workspace:*",
+    "@offline/shared": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/react": "~19.0.10",
+    "typescript": "~5.8.3"
+  }
+}

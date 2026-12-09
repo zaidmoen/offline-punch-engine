@@ -1,0 +1,22 @@
+services:
+  dynamodb:
+    image: amazon/dynamodb-local:2.6.0
+    command: "-jar DynamoDBLocal.jar -inMemory -sharedDb"
+    ports:
+      - "127.0.0.1:8000:8000"
+  postgres:
+    image: postgres:16
+    command: ["postgres", "-c", "wal_level=logical"]
+    environment:
+      POSTGRES_USER: poc
+      POSTGRES_PASSWORD: poc-local-only
+      POSTGRES_DB: projection
+    ports:
+      - "127.0.0.1:5433:5432"
+    volumes:
+      - ./projection.sql:/docker-entrypoint-initdb.d/01-projection.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U poc -d projection"]
+      interval: 2s
+      timeout: 3s
+      retries: 20

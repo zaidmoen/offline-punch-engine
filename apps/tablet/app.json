@@ -1,0 +1,24 @@
+{
+  "expo": {
+    "name": "Offline Punch",
+    "slug": "offline-punch-engine",
+    "version": "1.0.0",
+    "orientation": "default",
+    "userInterfaceStyle": "light",
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "dev.offlinepunch.tablet",
+      "infoPlist": {
+        "NSAppTransportSecurity": {
+          "NSAllowsLocalNetworking": true
+        }
+      }
+    },
+    "android": {
+      "package": "dev.offlinepunch.tablet"
+    },
+    "plugins": [
+      "expo-sqlite"
+    ]
+  }
+}

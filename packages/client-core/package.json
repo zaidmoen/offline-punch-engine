@@ -1,0 +1,14 @@
+{
+  "name": "@offline/client-core",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./node": "./adapters/betterSqlite.ts"
+  },
+  "dependencies": {
+    "@offline/shared": "workspace:*",
+    "better-sqlite3": "^11.9.1",
+    "uuid": "^11.1.0"
+  }
+}

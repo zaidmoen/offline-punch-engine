@@ -1,0 +1,6 @@
+dev.env
+*.pem
+.venv/
+__pycache__/
+.pytest_cache/
+*.sqlite*

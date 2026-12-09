@@ -1,0 +1,9 @@
+config:
+  edition: 3
+streams:
+  location_records:
+    auto_subscribe: true
+    query: SELECT * FROM punch_records WHERE tenant_id = auth.parameter('tenant_id') AND location_id = auth.parameter('location_id')
+  device_receipts:
+    auto_subscribe: true
+    query: SELECT * FROM punch_commands WHERE tenant_id = auth.parameter('tenant_id') AND location_id = auth.parameter('location_id') AND device_id = auth.user_id()

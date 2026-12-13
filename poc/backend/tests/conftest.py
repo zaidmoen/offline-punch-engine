@@ -24,7 +24,7 @@ os.environ.setdefault("AWS_ACCESS_KEY_ID", "local")
 os.environ.setdefault("AWS_SECRET_ACCESS_KEY", "local")
 os.environ.setdefault("AWS_DEFAULT_REGION", "us-east-1")
 DYNAMO = os.getenv("DYNAMODB_ENDPOINT", "http://127.0.0.1:18000")
-PG = os.getenv("PROJECTION_DSN", "postgresql://poc:poc-local-only@127.0.0.1:15434/projection")
+PG = os.getenv("PROJECTION_DSN", "postgresql://poc:poc-local-only@127.0.0.1:15434/projection_test")
 
 
 def _reachable(url: str) -> bool:

@@ -1,0 +1,215 @@
+{
+ "uid": "punch-sync",
+ "title": "Punch sync (POC)",
+ "schemaVersion": 39,
+ "time": {
+  "from": "now-30m",
+  "to": "now"
+ },
+ "refresh": "10s",
+ "panels": [
+  {
+   "id": 1,
+   "type": "timeseries",
+   "title": "Push results per second",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prom"
+   },
+   "gridPos": {
+    "h": 8,
+    "w": 12,
+    "x": 0,
+    "y": 0
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short"
+    },
+    "overrides": []
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "sum by (status) (rate(punch_ops_total[1m]))",
+     "legendFormat": "{{status}}"
+    }
+   ]
+  },
+  {
+   "id": 2,
+   "type": "timeseries",
+   "title": "HTTP latency p50/p95/p99 (push)",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prom"
+   },
+   "gridPos": {
+    "h": 8,
+    "w": 12,
+    "x": 12,
+    "y": 0
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "s"
+    },
+    "overrides": []
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "histogram_quantile(0.5, sum by (le) (rate(punch_http_request_duration_seconds_bucket{route=\"/v1/sync/push\"}[1m])))",
+     "legendFormat": "p50"
+    },
+    {
+     "refId": "B",
+     "expr": "histogram_quantile(0.95, sum by (le) (rate(punch_http_request_duration_seconds_bucket{route=\"/v1/sync/push\"}[1m])))",
+     "legendFormat": "p95"
+    },
+    {
+     "refId": "C",
+     "expr": "histogram_quantile(0.99, sum by (le) (rate(punch_http_request_duration_seconds_bucket{route=\"/v1/sync/push\"}[1m])))",
+     "legendFormat": "p99"
+    }
+   ]
+  },
+  {
+   "id": 3,
+   "type": "timeseries",
+   "title": "Contention retries and backend errors",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prom"
+   },
+   "gridPos": {
+    "h": 8,
+    "w": 12,
+    "x": 0,
+    "y": 8
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short"
+    },
+    "overrides": []
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "rate(punch_contention_retries_total[1m])",
+     "legendFormat": "contention retries/s"
+    },
+    {
+     "refId": "B",
+     "expr": "sum by (kind) (rate(punch_backend_errors_total[1m]))",
+     "legendFormat": "backend {{kind}}/s"
+    },
+    {
+     "refId": "C",
+     "expr": "sum by (route) (rate(punch_rate_limited_total[1m]))",
+     "legendFormat": "rate limited {{route}}/s"
+    }
+   ]
+  },
+  {
+   "id": 4,
+   "type": "timeseries",
+   "title": "CDC lag and poison records",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prom"
+   },
+   "gridPos": {
+    "h": 8,
+    "w": 12,
+    "x": 12,
+    "y": 8
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short"
+    },
+    "overrides": []
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "punch_cdc_lag_seconds",
+     "legendFormat": "lag seconds"
+    },
+    {
+     "refId": "B",
+     "expr": "increase(punch_cdc_poison_records_total[5m])",
+     "legendFormat": "poison (5m)"
+    }
+   ]
+  },
+  {
+   "id": 5,
+   "type": "timeseries",
+   "title": "Notifications",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prom"
+   },
+   "gridPos": {
+    "h": 8,
+    "w": 12,
+    "x": 0,
+    "y": 16
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short"
+    },
+    "overrides": []
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "punch_sse_subscribers",
+     "legendFormat": "open streams"
+    },
+    {
+     "refId": "B",
+     "expr": "rate(punch_notifications_sent_total[1m])",
+     "legendFormat": "sent/s"
+    },
+    {
+     "refId": "C",
+     "expr": "rate(punch_notifications_coalesced_total[1m])",
+     "legendFormat": "coalesced/s"
+    }
+   ]
+  },
+  {
+   "id": 6,
+   "type": "timeseries",
+   "title": "Reconciliation mismatches",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prom"
+   },
+   "gridPos": {
+    "h": 8,
+    "w": 12,
+    "x": 12,
+    "y": 16
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short"
+    },
+    "overrides": []
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "punch_reconcile_mismatches",
+     "legendFormat": "{{kind}}"
+    }
+   ]
+  }
+ ]
+}

@@ -29,7 +29,10 @@ final class FakeServer: SyncAPI, @unchecked Sendable {
         if failNextRequests > 0 { failNextRequests -= 1; throw SyncError.transport("connection reset") }
         if expireTokens { throw SyncError.http(status: 401, code: "token_expired") }
     }
-    func push(_ batch: [PushOp], token: String) async throws -> PushResponse {
+    var lastTraceparent: String?
+
+    func push(_ batch: [PushOp], token: String, traceparent: String?) async throws -> PushResponse {
+        lastTraceparent = traceparent
         try gate()
         let results: [OpResult] = batch.map { op in
             if let prev = ops[op.op_id] {
@@ -167,7 +170,9 @@ final class SyncEngineTests: XCTestCase {
             init(_ inner: FakeServer) { self.inner = inner }
             func enroll(code: String, label: String) async throws -> Tokens { try await inner.enroll(code: code, label: label) }
             func refresh(_ t: String) async throws -> Tokens { try await inner.refresh(t) }
-            func push(_ ops: [PushOp], token: String) async throws -> PushResponse { try await inner.push(ops, token: token) }
+            func push(_ ops: [PushOp], token: String, traceparent: String?) async throws -> PushResponse {
+                try await inner.push(ops, token: token, traceparent: traceparent)
+            }
             func pull(cursor: Int64, limit: Int, token: String) async throws -> PullResponse { throw SyncError.transport("offline") }
         }
         let id = try store.recordPunch(employeeId: "e100", punchType: "CLOCK_IN")
@@ -231,8 +236,8 @@ final class LiveAPITests: XCTestCase {
             init(_ inner: HTTPSyncAPI) { self.inner = inner }
             func enroll(code: String, label: String) async throws -> Tokens { try await inner.enroll(code: code, label: label) }
             func refresh(_ t: String) async throws -> Tokens { try await inner.refresh(t) }
-            func push(_ ops: [PushOp], token: String) async throws -> PushResponse {
-                let r = try await inner.push(ops, token: token)
+            func push(_ ops: [PushOp], token: String, traceparent: String?) async throws -> PushResponse {
+                let r = try await inner.push(ops, token: token, traceparent: traceparent)
                 if !lost { lost = true; throw SyncError.transport("response lost") }
                 return r
             }

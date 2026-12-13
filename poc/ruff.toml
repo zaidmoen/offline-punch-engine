@@ -15,3 +15,7 @@ ignore = [
 [lint.per-file-ignores]
 "**/tests/**" = ["S", "B017"]
 "e2e/**" = ["S"]
+# Harnesses drive docker and print wide tables; they are tools, not the product.
+"chaos/**" = ["S", "E501"]
+"load/**" = ["S", "E501", "SIM105"]
+"shadow/**" = ["S", "E501"]

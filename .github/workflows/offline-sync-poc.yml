@@ -4,6 +4,12 @@ on:
     paths: ['poc/**', '.github/workflows/offline-sync-poc.yml']
   pull_request:
     paths: ['poc/**', '.github/workflows/offline-sync-poc.yml']
+  workflow_dispatch:
+    inputs:
+      load:
+        description: 'Also run the (slow) load and polling-vs-SSE benchmarks'
+        type: boolean
+        default: false
 permissions:
   contents: read
 env:
@@ -24,8 +30,10 @@ jobs:
           cache: pip
           cache-dependency-path: poc/backend/requirements-dev.txt
       - run: pip install -r poc/backend/requirements-dev.txt
-      - name: Domain tests (no infrastructure)
-        run: cd poc && python -m pytest -q -p no:warnings backend/tests/test_domain.py
+      - name: Static analysis (ruff)
+        run: cd poc && ruff check .
+      - name: Domain and unit tests (no infrastructure)
+        run: cd poc && python -m pytest -q -p no:warnings backend/tests/test_domain.py backend/tests/test_units.py
       - name: Start full stack (DynamoDB Local, PostgreSQL, API, CDC, PowerSync)
         run: cd poc && docker compose --profile powersync up -d --build --wait
       - name: Backend integration tests (DynamoDB Local + PostgreSQL)
@@ -48,6 +56,11 @@ jobs:
         run: |
           docker run --rm --network host -v "$PWD/poc/ios/PunchSync:/src:ro" -e API_URL=http://127.0.0.1:18080 swift:6.0 \
             bash -c 'apt-get update -qq && apt-get install -y -qq libsqlite3-dev >/dev/null && cp -r /src /w && cd /w && swift test'
+      - name: Shadow replay (simulated reference model vs real write path on an isolated table)
+        run: cd poc && python shadow/shadow_replay.py --seed 7
+      - name: Chaos tests (kill / pause / stop real containers)
+        env: {CHAOS: '1'}
+        run: cd poc && python -m pytest -q -p no:warnings -rs -s chaos
       - name: Projection status and reconciliation report
         if: always()
         run: |
@@ -71,3 +84,25 @@ jobs:
         with: {gradle-version: '8.10.2'}
       - working-directory: poc/android
         run: gradle --no-daemon :app:assembleDebug :app:lintDebug
+
+  load:
+    name: Load and polling-vs-SSE benchmarks (manual)
+    if: github.event_name == 'workflow_dispatch' && inputs.load
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      AWS_ACCESS_KEY_ID: local
+      AWS_SECRET_ACCESS_KEY: local
+      AWS_DEFAULT_REGION: us-east-1
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - run: pip install -r poc/backend/requirements-dev.txt
+      - run: cd poc && docker compose up -d --build --wait
+      - run: cd poc && for s in devices-10 devices-50 hot-location duplicate-submissions; do python load/loadtest.py --scenario $s > /dev/null; done
+      - run: cd poc && python load/notify_vs_poll.py --watchers 10 --punches 20
+      - run: cd poc && python load/summarize.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: load-results, path: poc/load/results}

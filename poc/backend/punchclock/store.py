@@ -36,7 +36,7 @@ from pydantic import ValidationError
 from .authorization import PunchAuthorizer
 from .config import Settings
 from .domain import (EmployeeState, Identity, PushOp, decide, iso, op_hash)
-from .errors import classify
+from .errors import BackendUnavailable, classify
 
 _ser, _de = TypeSerializer(), TypeDeserializer()
 REV_WIDTH = 12
@@ -104,7 +104,7 @@ class Store:
 
     def __init__(self, settings: Settings, client=None, clock: Callable[[], datetime] | None = None,
                  authorizer: PunchAuthorizer | None = None, contention: ContentionPolicy | None = None,
-                 observer: StoreObserver | None = None):
+                 observer: StoreObserver | None = None, batch_reads: bool = True):
         self.s = settings
         self.db = client or boto3.client(
             "dynamodb", endpoint_url=settings.dynamodb_endpoint,
@@ -113,6 +113,9 @@ class Store:
         self.authorizer = authorizer or PunchAuthorizer(self)
         self.contention = contention or ContentionPolicy()
         self.observer = observer
+        # One BatchGetItem for the op record, employee, feed counter and employee state instead of
+        # four sequential GetItems (same consistent reads, fewer round trips). See ADR-007.
+        self.batch_reads = batch_reads
         # Test hook: called before each transaction attempt (fault injection).
         self.before_transact: Callable[[list], None] | None = None
 
@@ -133,6 +136,22 @@ class Store:
     def get(self, pk: str, sk: str) -> dict | None:
         return dec(self.db.get_item(TableName=self.s.table, Key=enc({"pk": pk, "sk": sk}),
                                     ConsistentRead=True).get("Item"))
+
+    def get_many(self, keys: list[tuple[str, str]]) -> dict[tuple[str, str], dict | None]:
+        """Strongly consistent BatchGetItem; retries unprocessed keys, then reports the store as throttled."""
+        out: dict[tuple[str, str], dict | None] = {k: None for k in keys}
+        request: dict[str, Any] = {self.s.table: {"Keys": [enc({"pk": pk, "sk": sk}) for pk, sk in dict.fromkeys(keys)],
+                                                  "ConsistentRead": True}}
+        for attempt in range(6):
+            resp = self.db.batch_get_item(RequestItems=request)
+            for item in resp.get("Responses", {}).get(self.s.table, []):
+                d = dec(item)
+                out[(d["pk"], d["sk"])] = d
+            request = resp.get("UnprocessedKeys") or {}
+            if not request:
+                return out
+            time.sleep(self.contention.delay(attempt))
+        raise BackendUnavailable("throttled", retry_after_seconds=1)
 
     def put(self, item: dict, condition: str | None = None) -> None:
         args: dict[str, Any] = {"TableName": self.s.table, "Item": enc(item)}
@@ -199,20 +218,29 @@ class Store:
                     "detail": exc.errors(include_url=False, include_context=False)[:3]}
         digest = op_hash(op)
         op_pk = f"OP#{ident.tenant_id}#{op.op_id}"
-        existing = self.get(op_pk, "OP")
+        p = op.payload
+        tenant, location = ident.tenant_id, ident.location_id
+        op_key, emp_key = (op_pk, "OP"), (f"TENANT#{tenant}", f"EMP#{p.employee_id}")
+        meta_key, state_key = (feed_pk(tenant, location), "#META"), (f"TENANT#{tenant}", f"EMPSTATE#{p.employee_id}")
+        pre = self.get_many([op_key, emp_key, meta_key, state_key]) if self.batch_reads else None
+        existing = pre[op_key] if pre else self.get(*op_key)
         if existing:
             return self._replay(existing, ident, digest)
-        reason = self.authorizer.authorize(ident, op)
+        reason = (self.authorizer.authorize(ident, op, employee=pre[emp_key]) if pre
+                  else self.authorizer.authorize(ident, op))
         if reason:
             return self._reject(ident, op, digest, reason)
 
-        p = op.payload
-        tenant, location = ident.tenant_id, ident.location_id
         for attempt in range(self.contention.max_attempts):
             now = self.clock()
-            meta = self.get(feed_pk(tenant, location), "#META")
+            if pre is None:
+                fresh = self.get_many([meta_key, state_key]) if self.batch_reads else \
+                    {meta_key: self.get(*meta_key), state_key: self.get(*state_key)}
+            else:
+                fresh, pre = pre, None  # first attempt reuses the prefetched items
+            meta = fresh[meta_key]
             rev = (meta["rev"] if meta else 0) + 1
-            raw_state = self.get(f"TENANT#{tenant}", f"EMPSTATE#{p.employee_id}")
+            raw_state = fresh[state_key]
             state = _state(raw_state)
             decision = decide(p, state, now, self.s.max_skew_seconds, self.s.late_sync_seconds)
             result = {"op_id": str(op.op_id), "status": "APPLIED", "rev": rev, "punch_id": str(p.punch_id),

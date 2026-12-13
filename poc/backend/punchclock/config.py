@@ -29,6 +29,10 @@ class Settings:
     sse_reconnect_ms: int = 3000
     sse_max_subscribers: int = 2000
     metrics_token: str | None = None
+    contention_max_attempts: int = 8
+    contention_base_ms: float = 10.0
+    contention_cap_ms: float = 250.0
+    batch_reads: bool = True
 
     @staticmethod
     def from_env() -> "Settings":
@@ -55,4 +59,8 @@ class Settings:
             sse_reconnect_ms=int(os.getenv("SSE_RECONNECT_MS", "3000")),
             sse_max_subscribers=int(os.getenv("SSE_MAX_SUBSCRIBERS", "2000")),
             metrics_token=os.getenv("METRICS_TOKEN") or None,
+            contention_max_attempts=int(os.getenv("CONTENTION_MAX_ATTEMPTS", "8")),
+            contention_base_ms=float(os.getenv("CONTENTION_BASE_MS", "10")),
+            contention_cap_ms=float(os.getenv("CONTENTION_CAP_MS", "250")),
+            batch_reads=os.getenv("BATCH_READS", "1") != "0",
         )

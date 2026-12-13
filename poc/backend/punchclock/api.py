@@ -34,7 +34,7 @@ from .projection import Projector
 from .ratelimit import RateLimiter
 from .reconcile import reconcile, status
 from .service import SyncService
-from .store import Store, Unauthorized
+from .store import ContentionPolicy, Store, Unauthorized
 
 log = logging.getLogger("punchclock.api")
 
@@ -78,7 +78,9 @@ def create_app(settings: Settings | None = None, store: Store | None = None, key
     configure_logging()
     settings = settings or Settings.from_env()
     metrics = metrics or Metrics()
-    store = store or Store(settings)
+    contention = ContentionPolicy(settings.contention_max_attempts, settings.contention_base_ms / 1000,
+                                  settings.contention_cap_ms / 1000)
+    store = store or Store(settings, contention=contention, batch_reads=settings.batch_reads)
     store.observer = store.observer or StoreObserverMetrics(metrics)
     keys = keys or KeyRing.from_dir(settings.key_dir)
     if projector is None and settings.projection_dsn:
@@ -311,7 +313,10 @@ def create_app(settings: Settings | None = None, store: Store | None = None, key
             out.update(stage="COMMITTED", location_id=location, journal_present=journal is not None,
                        flags=result.get("flags"))
             if projector:
-                out["projected"] = bool(projector.is_projected([result["punch_id"]]))
+                try:
+                    out["projected"] = bool(projector.is_projected([result["punch_id"]]))
+                except Exception:  # noqa: BLE001 - Option B stage is optional; never fail the diagnosis
+                    out["projected"], out["projection"] = None, "unavailable"
         return out
 
     @app.get("/v1/admin/integrity", dependencies=[Depends(admin)])

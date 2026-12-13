@@ -14,7 +14,7 @@ from fastapi.testclient import TestClient
 from conftest import needs_dynamo, needs_pg, punch_op
 from punchclock.api import create_app
 from punchclock.reconcile import reconcile
-from punchclock.store import enc, feed_pk, rev_key
+from punchclock.store import Store, enc, feed_pk, rev_key
 
 pytestmark = needs_dynamo
 ADMIN = {"X-Admin-Key": "local-admin-key-not-a-secret"}
@@ -57,6 +57,20 @@ def test_throttling_mid_batch_keeps_earlier_acks_and_preserves_fifo(store, enrol
     assert [r["rev"] for r in again] == [1, 2, 3]
 
 
+def test_batched_and_sequential_reads_are_equivalent(settings, store, enroll):
+    """BATCH_READS is a performance switch only: both paths give identical results on one table."""
+    _, _, ident = enroll()
+    sequential = Store(settings, batch_reads=False)
+    ops = [punch_op(i, "e100" if i % 2 else "e101") for i in range(1, 7)]
+    bad = punch_op(7, "e200")  # other tenant's employee
+    first = [sequential.push(ident, [o])[0] if i % 2 else store.push(ident, [o])[0] for i, o in enumerate(ops)]
+    assert [r["status"] for r in first] == ["APPLIED"] * 6 and [r["rev"] for r in first] == [1, 2, 3, 4, 5, 6]
+    replay_a, replay_b = store.push(ident, ops), sequential.push(ident, ops)
+    assert [r["rev"] for r in replay_a] == [r["rev"] for r in replay_b] == [1, 2, 3, 4, 5, 6]
+    assert {r["status"] for r in replay_a + replay_b} == {"DUPLICATE"}
+    assert store.push(ident, [bad])[0]["code"] == sequential.push(ident, [bad])[0]["code"] == "EMPLOYEE_NOT_FOUND"
+
+
 def test_unreachable_store_on_pull_returns_503_with_retry_after(api, store):
     t = enroll_http(api)
     original = store._query_feed
@@ -79,6 +93,8 @@ def test_trace_context_flows_from_client_to_op_record_and_diagnostics(api):
     r = api.post("/v1/sync/push", headers={**bearer(t), "traceparent": f"00-{trace_id}-00f067aa0ba902b7-01"},
                  json={"ops": [op]})
     assert r.headers["traceparent"].startswith(f"00-{trace_id}-")
+    first = r.json()["results"][0]
+    assert first["status"] == "APPLIED", f"first attempt did not commit (trace stored is the committing one): {first}"
     # A retry with a different trace still resolves to the original op record and its first trace.
     api.post("/v1/sync/push", headers=bearer(t), json={"ops": [op]})
     diag = api.get(f"/v1/admin/tenants/tenant-a/ops/{op['op_id']}", headers=ADMIN).json()
@@ -93,6 +109,16 @@ def test_trace_context_flows_from_client_to_op_record_and_diagnostics(api):
     assert 'punch_ops_total{code="",status="DUPLICATE"} 1.0' in metrics
     for label in ("op_id", "employee_id", "punch_id", "device_id"):
         assert label + "=" not in metrics  # no high-cardinality labels
+
+
+def test_op_diagnostics_degrade_when_the_projection_is_unavailable(settings, store, keys):
+    """Regression: on a fresh stack the projection schema may not exist yet; diagnosing an op must still work."""
+    client = TestClient(create_app(replace(settings, projection_dsn="postgresql://nobody:x@127.0.0.1:1/none"), store, keys))
+    t = enroll_http(client)
+    op = punch_op(1)
+    client.post("/v1/sync/push", headers=bearer(t), json={"ops": [op]})
+    diag = client.get(f"/v1/admin/tenants/tenant-a/ops/{op['op_id']}", headers=ADMIN).json()
+    assert diag["stage"] == "COMMITTED" and diag["projected"] is None and diag["projection"] == "unavailable"
 
 
 def test_metrics_endpoint_can_require_a_token(settings, store, keys):

@@ -104,3 +104,57 @@ show the **relative** cost of each stage. They do not predict AWS latency.
 [`.github/workflows/offline-sync-poc.yml`](../.github/workflows/offline-sync-poc.yml) runs the same stack on
 `ubuntu-latest`. Results for the pushed branch are reported in the delivery notes. A CI run was not used to produce
 any number on this page.
+
+---
+
+# Phase II results (branch `feat/sync-engine-architecture-hardening`)
+
+All runs on 2026-12-13, same host. Raw logs: [`test-evidence/phase2/`](test-evidence/phase2).
+
+| Suite | Kind | Result | Log |
+|---|---|---|---|
+| Ruff static analysis | Lint (backend, tests, harnesses) | clean | backend-pytest.log |
+| Backend | Unit + integration vs DynamoDB Local + PG (incl. SSE over real uvicorn) | **66 passed** on a freshly created stack (Phase I: 47) | backend-pytest.log |
+| End-to-end incl. PowerSync | Integration vs compose stack | **7 passed** | e2e-pytest.log |
+| Chaos | **Real** container kill / pause / stop | **5 passed** | chaos-pytest.log |
+| Kotlin `sync-core` | Unit (virtual time, fakes) + real SQLite + 2 OS-level process kills + live API + live SSE | **36 passed** (Phase I: 13) | kotlin.log |
+| Swift `PunchSync` | XCTest on Linux incl. live API and live SSE | **19 passed** (Phase I: 9) | swift.log |
+| Android `app` | `assembleDebug` + `lintDebug` with the coordinator wiring | built, lint passed | android.log |
+| PowerSync Kotlin SDK check | Official SDK vs local service | compiled; run in CI | CI |
+| Shadow replay | 3 seeds, isolated `shadow_*` tables (simulated reference model) | 0 missing, 0 duplicate effects | shadow.log |
+| Load | 8 scenarios (run 1) + 14-run controlled A/B (run 2) + polling vs SSE | every run verified exactly-once and gap-free | `poc/load/results/` |
+
+## Defects found and fixed during Phase II (with regression tests)
+
+1. **Reconciliation blind to content conflicts.** It compared revision numbers only.
+   - Found when DynamoDB Local restarted empty while the PostgreSQL volume survived.
+   - Fix: compare `punch_id` per revision and report `conflicting_total`.
+   - Test: `test_reconcile_detects_conflicting_rows_after_authoritative_reset`.
+2. **Silently bypassed decorator (LSP).**
+   - A transport decorator overriding the old two-argument `push` was skipped once the engine called a new
+     overload. `LiveApiTest` caught it.
+   - Fix: one `push(ops, token, traceparent)` method.
+3. **Live test reported PASSED when skipped.** Fixed in Phase I wrap-up; still enforced.
+4. **Claimed batch stuck after token refresh.** Found in review before the first run: a claimed batch would
+   stay UPLOADING after `token_expired`. Fix: release claimed ops on any request failure.
+5. **Safety-net timer could be postponed forever** by irrelevant triggers.
+   - Fix: an armed timer is only ever moved earlier.
+   - Test: `eventDrivenIgnoresDuplicateNotificationsAndRecoversLostOnesByFallbackPoll`.
+6. **Debounced hints consumed the retry budget.** Caught before release by reasoning, then tested:
+   `debouncedHintsDoNotConsumeTheRetryBudget`.
+7. **Op diagnostics crashed when the projection schema was missing.**
+   - This was the intermittent failure seen on the first run after a fresh stack.
+   - Fix: the endpoint degrades to `projected: null`.
+   - Test: `test_op_diagnostics_degrade_when_the_projection_is_unavailable`.
+8. **Pulling on every notification cost more requests than polling at high write rates.** Measured.
+   - Fix: a 2 s client debounce.
+   - Tests: `notificationBurstsAreDebouncedIntoOnePull` (Kotlin), `testNotificationBurstsAreDebounced` (Swift).
+
+## Not run in Phase II
+
+- AWS.
+- Physical devices.
+- Android emulator.
+- iOS adapters on Apple hardware.
+- PowerSync Swift SDK.
+- Battery and data-usage measurements.

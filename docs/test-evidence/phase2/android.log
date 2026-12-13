@@ -1,0 +1,6 @@
+# Android app (cirruslabs android-sdk:35): :app:assembleDebug :app:lintDebug
+> Task :sync-core:checkKotlinGradlePluginConfigurationErrors SKIPPED
+> Task :app:checkKotlinGradlePluginConfigurationErrors SKIPPED
+w: file:///src/sync-core/src/main/kotlin/com/example/punchsync/ChangeNotifications.kt:79:20 'constructor(p0: String!): URL' is deprecated. Deprecated in Java.
+w: file:///src/sync-core/src/main/kotlin/com/example/punchsync/SyncApi.kt:50:20 'constructor(p0: String!): URL' is deprecated. Deprecated in Java.
+BUILD SUCCESSFUL in 1m 55s

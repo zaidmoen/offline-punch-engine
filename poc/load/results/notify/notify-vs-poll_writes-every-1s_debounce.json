@@ -1,0 +1,17 @@
+[
+  {
+    "mode": "sse-debounce",
+    "watchers": 20,
+    "punches": 30,
+    "writer_interval_s": 1.0,
+    "window_s": 34.9,
+    "watcher_requests": 361,
+    "requests_per_watcher_per_minute": 31.0,
+    "delivered": "600/600",
+    "freshness_ms": {
+      "p50": 1073.2,
+      "p95": 2000.6,
+      "max": 2501.7
+    }
+  }
+]

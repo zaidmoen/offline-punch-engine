@@ -18,7 +18,6 @@ import base64
 import hashlib
 import hmac
 import json
-import os
 import secrets
 import time
 from dataclasses import dataclass
@@ -196,7 +195,8 @@ class AuthService:
     def _tokens(self, device: dict, sid: str, secret: str) -> TokenPair:
         now = int(self.now())
         kid, key = self.keys.signing
-        claims = {"iss": self.s.issuer, "aud": self.s.audience, "sub": device["sk"].split("#", 1)[1],"iat": now, "nbf": now - 5, "exp": now + self.s.access_ttl_seconds,
+        claims = {"iss": self.s.issuer, "aud": self.s.audience, "sub": device["sk"].split("#", 1)[1],
+                  "iat": now, "nbf": now - 5, "exp": now + self.s.access_ttl_seconds,
                   "jti": secrets.token_hex(8), "sid": sid, "tenant_id": device["tenant_id"],
                   "org_id": device["org_id"], "location_id": device["location_id"],
                   "device_kind": device["device_kind"]}

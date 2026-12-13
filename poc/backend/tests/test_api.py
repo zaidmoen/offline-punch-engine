@@ -3,7 +3,6 @@ import os
 import random
 import tempfile
 import uuid
-from datetime import datetime, timezone
 
 import pytest
 from fastapi.testclient import TestClient

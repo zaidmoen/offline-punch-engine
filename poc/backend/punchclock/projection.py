@@ -19,7 +19,8 @@ import json
 import logging
 import os
 from datetime import datetime, timezone
-from typing import Any, Iterable
+from typing import Any
+from collections.abc import Iterable
 
 import psycopg
 from psycopg.types.json import Jsonb

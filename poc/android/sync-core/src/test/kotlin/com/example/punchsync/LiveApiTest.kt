@@ -1,6 +1,7 @@
 package com.example.punchsync
 
 import org.json.JSONObject
+import org.junit.jupiter.api.Assumptions
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
@@ -25,7 +26,7 @@ class LiveApiTest {
     }
 
     @Test fun offlineThenOnlineAgainstRealBackend() {
-        if (base.isEmpty()) { println("SKIPPED: API_URL not set"); return }
+        Assumptions.assumeTrue(base.isNotEmpty(), "API_URL not set: live test skipped, not faked")
         val dir = Files.createTempDirectory("live").toFile()
         val path = File(dir, "kiosk.sqlite").absolutePath
         val api = HttpSyncApi(base)

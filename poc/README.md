@@ -17,6 +17,10 @@ local use. Design: [docs/architecture.md](../docs/architecture.md).
 | `android/app/` | Android wiring: framework SQLite, Keystore token store, WorkManager, connectivity |
 | `ios/PunchSync/` | Swift package: SQLite outbox, sync engine, iOS adapters (Keychain, BGTask, NWPathMonitor) |
 | `ios/PowerSyncOption/` | PowerSync Swift connector sketch. **Not compiled.** |
+| `load/` | Load harness, scenario runner, A/B runner, polling-vs-SSE comparison |
+| `chaos/` | Real-infrastructure chaos tests (opt-in) |
+| `shadow/` | Shadow replay and mismatch report |
+| `observability/` | Prometheus scrape config and Grafana dashboard (optional profile) |
 
 ## Run
 
@@ -42,13 +46,29 @@ docker compose exec api python -m punchclock.cli backfill
 docker compose exec api python -m punchclock.cli reset-checkpoints  # replay the stream from TRIM_HORIZON
 ```
 
+## Phase II harnesses
+
+```sh
+ruff check .                                       # static analysis (backend, tests, harnesses)
+CHAOS=1 python -m pytest -s chaos                  # kills / pauses / stops real containers; run on a disposable stack
+python shadow/shadow_replay.py --seed 7            # shadow replay on an isolated shadow_* table (simulated reference model)
+python load/loadtest.py --scenario devices-50      # one load scenario; see load/loadtest.py for the list
+bash load/run_ab.sh                                # controlled A/B of the read-path optimization (restarts the API)
+python load/notify_vs_poll.py                      # polling vs Server-Sent Events request volume and freshness
+docker compose --profile observability up -d       # optional Prometheus (19090) + Grafana (13000)
+curl http://127.0.0.1:18080/metrics                # API metrics; CDC metrics on :19101/metrics
+```
+
+Server knobs for experiments (environment, see `compose.yaml`): `BATCH_READS`, `CONTENTION_BASE_MS`,
+`CONTENTION_CAP_MS`, `CONTENTION_MAX_ATTEMPTS`, `PUSH_RATE_PER_SECOND`.
+
 ## Native clients
 
 The stack must be running. The commands use containers, so no local JDK or Swift toolchain is needed. On Linux, replace
 `host.docker.internal` with `127.0.0.1` and add `--network host`.
 
 ```sh
-# Kotlin engine tests (13, including live API and OS-level process kill)
+# Kotlin engine tests (35, including live API, live SSE and OS-level process kills)
 cd poc/android
 docker run --rm -v "$PWD":/src -w /src --add-host=host.docker.internal:host-gateway \
   -e API_URL=http://host.docker.internal:18080 gradle:8.10.2-jdk17 gradle --no-daemon :sync-core:test

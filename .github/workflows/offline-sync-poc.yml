@@ -1,0 +1,73 @@
+name: Offline sync POC (DynamoDB + PowerSync evaluation)
+on:
+  push:
+    paths: ['poc/**', '.github/workflows/offline-sync-poc.yml']
+  pull_request:
+    paths: ['poc/**', '.github/workflows/offline-sync-poc.yml']
+permissions:
+  contents: read
+env:
+  AWS_ACCESS_KEY_ID: local
+  AWS_SECRET_ACCESS_KEY: local
+  AWS_DEFAULT_REGION: us-east-1
+
+jobs:
+  stack:
+    name: Backend, CDC, PowerSync, Kotlin and Swift against the local stack
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: poc/backend/requirements-dev.txt
+      - run: pip install -r poc/backend/requirements-dev.txt
+      - name: Domain tests (no infrastructure)
+        run: cd poc && python -m pytest -q -p no:warnings backend/tests/test_domain.py
+      - name: Start full stack (DynamoDB Local, PostgreSQL, API, CDC, PowerSync)
+        run: cd poc && docker compose --profile powersync up -d --build --wait
+      - name: Backend integration tests (DynamoDB Local + PostgreSQL)
+        run: cd poc && python -m pytest -q -p no:warnings -rs backend/tests
+      - name: End-to-end tests over HTTP incl. PowerSync service
+        run: cd poc && python -m pytest -q -p no:warnings -rs -s e2e
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: '17'}
+      - uses: gradle/actions/setup-gradle@v4
+        with: {gradle-version: '8.10.2'}
+      - name: Kotlin sync engine tests (incl. live API and process kill)
+        working-directory: poc/android
+        env: {API_URL: 'http://127.0.0.1:18080'}
+        run: gradle --no-daemon :sync-core:test
+      - name: PowerSync Kotlin SDK check (JVM)
+        working-directory: poc/android
+        env: {API_URL: 'http://127.0.0.1:18080', POWERSYNC_URL: 'http://127.0.0.1:18090'}
+        run: gradle --no-daemon :powersync-check:run
+      - name: Swift engine tests on Linux (incl. live API)
+        run: |
+          docker run --rm --network host -v "$PWD/poc/ios/PunchSync:/src:ro" -e API_URL=http://127.0.0.1:18080 swift:6.0 \
+            bash -c 'apt-get update -qq && apt-get install -y -qq libsqlite3-dev >/dev/null && cp -r /src /w && cd /w && swift test'
+      - name: Projection status and reconciliation report
+        if: always()
+        run: |
+          curl -fsS -H 'X-Admin-Key: local-admin-key-not-a-secret' http://127.0.0.1:18080/v1/admin/projection/status || true
+          curl -fsS -X POST -H 'X-Admin-Key: local-admin-key-not-a-secret' http://127.0.0.1:18080/v1/admin/projection/reconcile || true
+      - name: Logs on failure
+        if: failure()
+        run: cd poc && docker compose --profile powersync logs --tail 200
+      - if: always()
+        run: cd poc && docker compose --profile powersync down -v
+
+  android:
+    name: Android app build and lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: '17'}
+      - uses: gradle/actions/setup-gradle@v4
+        with: {gradle-version: '8.10.2'}
+      - working-directory: poc/android
+        run: gradle --no-daemon :app:assembleDebug :app:lintDebug

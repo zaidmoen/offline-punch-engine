@@ -106,3 +106,10 @@ sequenceDiagram
 - Per punch over 20 sequential punches: commit p50 312 ms → projection p50 593 ms → PowerSync delivery p50 859 ms.
 - PowerSync Kotlin SDK: offline → restart → lost response → retry → synced in about 7.6 s. Most of that is the SDK's
   default 5 s upload retry delay after the injected failure.
+
+## SQS
+
+SQS is **not part of this design**. Stream records are ordered per item, the projection is idempotent and
+order-independent, and checkpoints live in PostgreSQL, so a queue in between adds a hop, a second retention window and
+a second dead-letter path without fixing anything. The only optional use is as the Lambda event source mapping's
+on-failure destination. Full reasoning is in [architecture.md](architecture.md#sqs-decision).

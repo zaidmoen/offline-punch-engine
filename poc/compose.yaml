@@ -1,0 +1,78 @@
+# Local, disposable, synthetic-only POC stack. Ports bind to loopback only.
+#   docker compose up -d --wait            DynamoDB Local + PostgreSQL + API + CDC projector
+#   docker compose --profile powersync up -d   additionally a self-hosted PowerSync service
+name: punchclock-poc
+x-backend-env: &backend-env
+  AWS_ACCESS_KEY_ID: local
+  AWS_SECRET_ACCESS_KEY: local
+  AWS_DEFAULT_REGION: us-east-1
+  DYNAMODB_ENDPOINT: http://dynamodb:8000
+  PUNCH_TABLE: punchclock
+  PROJECTION_DSN: postgresql://poc:poc-local-only@postgres:5432/projection
+  JWT_ISSUER: punchclock-poc-local
+  JWT_AUDIENCE: punchclock-poc
+  JWT_KEY_DIR: /keys
+  ADMIN_API_KEY: local-admin-key-not-a-secret
+services:
+  dynamodb:
+    image: amazon/dynamodb-local:2.6.0
+    command: "-jar DynamoDBLocal.jar -inMemory -sharedDb"
+    ports: ["127.0.0.1:${DYNAMODB_HOST_PORT:-18000}:8000"]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s -o /dev/null http://localhost:8000 || exit 1"]
+      interval: 2s
+      retries: 30
+  postgres:
+    image: postgres:16
+    command: ["postgres", "-c", "wal_level=logical", "-c", "max_replication_slots=10", "-c", "max_wal_senders=10"]
+    environment:
+      POSTGRES_USER: poc
+      POSTGRES_PASSWORD: poc-local-only
+      POSTGRES_DB: projection
+    ports: ["127.0.0.1:${POSTGRES_HOST_PORT:-15434}:5432"]
+    volumes:
+      - ./backend/sql/projection.sql:/docker-entrypoint-initdb.d/01-projection.sql:ro
+      - ./powersync/storage.sql:/docker-entrypoint-initdb.d/02-powersync-storage.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U poc -d projection"]
+      interval: 2s
+      retries: 30
+  setup:
+    build: ./backend
+    environment: *backend-env
+    volumes: ["keys:/keys"]
+    user: root
+    command: ["sh", "-c", "python -m punchclock.cli init && python -m punchclock.cli seed && chown -R 10001 /keys"]
+    depends_on:
+      dynamodb: {condition: service_healthy}
+      postgres: {condition: service_healthy}
+  api:
+    build: ./backend
+    environment: *backend-env
+    volumes: ["keys:/keys"]
+    ports: ["127.0.0.1:${API_HOST_PORT:-18080}:8080"]
+    depends_on:
+      setup: {condition: service_completed_successfully}
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request;urllib.request.urlopen('http://localhost:8080/health')\""]
+      interval: 2s
+      retries: 30
+  cdc:
+    build: ./backend
+    environment: *backend-env
+    volumes: ["keys:/keys"]
+    command: ["python", "-m", "punchclock.cli", "run-cdc"]
+    depends_on:
+      setup: {condition: service_completed_successfully}
+  powersync:
+    profiles: ["powersync"]
+    image: journeyapps/powersync-service:latest
+    command: ["start", "-r", "unified"]
+    environment:
+      POWERSYNC_CONFIG_PATH: /config/powersync.yaml
+    volumes: ["./powersync:/config:ro"]
+    ports: ["127.0.0.1:${POWERSYNC_HOST_PORT:-18090}:8080"]
+    depends_on:
+      api: {condition: service_healthy}
+volumes:
+  keys:

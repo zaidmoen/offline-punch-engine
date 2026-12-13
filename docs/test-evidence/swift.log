@@ -1,0 +1,23 @@
+# 2026-12-13T07:25:19Z Swift tests (swift:6.0 Linux container, live API)
+Test Case 'LiveAPITests.testOfflineRestartLostResponseAgainstRealBackend' started at 2026-12-13 07:25:41.782
+Test Case 'LiveAPITests.testOfflineRestartLostResponseAgainstRealBackend' passed (0.219 seconds)
+	 Executed 1 test, with 0 failures (0 unexpected) in 0.219 (0.219) seconds
+Test Case 'SyncEngineTests.testAckedStaysVisibleUntilPulled' started at 2026-12-13 07:25:42.001
+Test Case 'SyncEngineTests.testAckedStaysVisibleUntilPulled' passed (0.019 seconds)
+Test Case 'SyncEngineTests.testBackoffJitterBounds' started at 2026-12-13 07:25:42.020
+Test Case 'SyncEngineTests.testBackoffJitterBounds' passed (0.012 seconds)
+Test Case 'SyncEngineTests.testClockOffsetMeasuredAndAttached' started at 2026-12-13 07:25:42.032
+Test Case 'SyncEngineTests.testClockOffsetMeasuredAndAttached' passed (0.022 seconds)
+Test Case 'SyncEngineTests.testExpiredTokenRefreshAndRevocation' started at 2026-12-13 07:25:42.054
+Test Case 'SyncEngineTests.testExpiredTokenRefreshAndRevocation' passed (0.03 seconds)
+Test Case 'SyncEngineTests.testLostResponseIsRetriedWithoutDuplicateEffect' started at 2026-12-13 07:25:42.084
+Test Case 'SyncEngineTests.testLostResponseIsRetriedWithoutDuplicateEffect' passed (0.026 seconds)
+Test Case 'SyncEngineTests.testOfflinePunchesSurviveRestartAndSyncInFifoOrder' started at 2026-12-13 07:25:42.110
+Test Case 'SyncEngineTests.testOfflinePunchesSurviveRestartAndSyncInFifoOrder' passed (0.036 seconds)
+Test Case 'SyncEngineTests.testPartialBatchFailureQuarantinesOnlyRejected' started at 2026-12-13 07:25:42.146
+Test Case 'SyncEngineTests.testPartialBatchFailureQuarantinesOnlyRejected' passed (0.123 seconds)
+Test Case 'SyncEngineTests.testRolledBackTransactionLeavesNoTrace' started at 2026-12-13 07:25:42.269
+Test Case 'SyncEngineTests.testRolledBackTransactionLeavesNoTrace' passed (0.01 seconds)
+	 Executed 8 tests, with 0 failures (0 unexpected) in 0.278 (0.278) seconds
+	 Executed 9 tests, with 0 failures (0 unexpected) in 0.497 (0.497) seconds
+	 Executed 9 tests, with 0 failures (0 unexpected) in 0.497 (0.497) seconds

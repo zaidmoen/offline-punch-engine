@@ -1,0 +1,58 @@
+# 2026-12-13T07:21:18Z backend tests (DynamoDB Local 2.6.0 + PostgreSQL 16, Windows 11 + Docker Desktop)
+============================= test session starts =============================
+platform win32 -- Python 3.12.8, pytest-8.3.5, pluggy-1.7.0 -- <venv>/python.exe
+cachedir: .pytest_cache
+hypothesis profile 'default' -> database=DirectoryBasedExampleDatabase(<repo>/poc/.hypothesis/examples)
+rootdir: <repo>/poc
+plugins: anyio-4.16.0, hypothesis-6.131.15
+collecting ... collected 47 items
+
+backend/tests/test_api.py::test_http_auth_failures PASSED                [  2%]
+backend/tests/test_api.py::test_http_push_pull_refresh_revoke PASSED     [  4%]
+backend/tests/test_api.py::test_http_jwks_and_health PASSED              [  6%]
+backend/tests/test_api.py::test_cross_tenant_read_attempt_via_http PASSED [  8%]
+backend/tests/test_api.py::test_model_offline_punches_survive_faults_and_restarts PASSED [ 10%]
+backend/tests/test_api.py::test_model_fault_injection_is_effective PASSED [ 12%]
+backend/tests/test_api.py::test_at_most_once_client_would_lose_punches PASSED [ 14%]
+backend/tests/test_auth.py::test_enrollment_issues_scoped_token PASSED   [ 17%]
+backend/tests/test_auth.py::test_enrollment_code_is_single_use PASSED    [ 19%]
+backend/tests/test_auth.py::test_expired_access_token_and_refresh PASSED [ 21%]
+backend/tests/test_auth.py::test_forged_and_tampered_tokens_rejected PASSED [ 23%]
+backend/tests/test_auth.py::test_validly_signed_token_for_wrong_location_is_rejected PASSED [ 25%]
+backend/tests/test_auth.py::test_refresh_rotation_and_reuse_detection PASSED [ 27%]
+backend/tests/test_auth.py::test_session_and_device_revocation PASSED    [ 29%]
+backend/tests/test_auth.py::test_key_rotation_keeps_old_tokens_valid PASSED [ 31%]
+backend/tests/test_auth.py::test_personal_device_requires_employee PASSED [ 34%]
+backend/tests/test_domain.py::test_clock_in_then_out_has_no_flags PASSED [ 36%]
+backend/tests/test_domain.py::test_anomalies_are_flagged_not_rejected PASSED [ 38%]
+backend/tests/test_domain.py::test_clock_skew_corrected_with_measured_offset PASSED [ 40%]
+backend/tests/test_domain.py::test_future_device_time_is_clamped_to_server_time PASSED [ 42%]
+backend/tests/test_domain.py::test_late_sync_flag PASSED                 [ 44%]
+backend/tests/test_domain.py::test_wire_validation PASSED                [ 46%]
+backend/tests/test_domain.py::test_op_hash_is_stable_and_payload_sensitive PASSED [ 48%]
+backend/tests/test_domain.py::test_state_machine_invariants PASSED       [ 51%]
+backend/tests/test_projection.py::test_stream_projection_end_to_end_and_lag PASSED [ 53%]
+backend/tests/test_projection.py::test_duplicate_and_out_of_order_delivery_converge PASSED [ 55%]
+backend/tests/test_projection.py::test_watermark_tracks_gaps_from_out_of_order PASSED [ 57%]
+backend/tests/test_projection.py::test_checkpoint_replay_is_idempotent PASSED [ 59%]
+backend/tests/test_projection.py::test_postgres_failure_does_not_advance_checkpoint PASSED [ 61%]
+backend/tests/test_projection.py::test_poison_events_are_parked_and_stream_continues PASSED [ 63%]
+backend/tests/test_projection.py::test_projection_recovery_by_backfill_and_reconcile PASSED [ 65%]
+backend/tests/test_projection.py::test_postgres_is_never_written_by_the_api_path PASSED [ 68%]
+backend/tests/test_sync.py::test_offline_batch_is_applied_in_order_with_gap_free_revisions PASSED [ 70%]
+backend/tests/test_sync.py::test_lost_response_retry_is_idempotent PASSED [ 72%]
+backend/tests/test_sync.py::test_idempotency_key_reuse_with_different_payload_is_rejected PASSED [ 74%]
+backend/tests/test_sync.py::test_partial_batch_failure_keeps_valid_punches PASSED [ 76%]
+backend/tests/test_sync.py::test_retryable_failure_stops_the_batch_to_preserve_fifo PASSED [ 78%]
+backend/tests/test_sync.py::test_transient_transaction_failure_is_retried_server_side PASSED [ 80%]
+backend/tests/test_sync.py::test_tenant_isolation_on_read_and_write PASSED [ 82%]
+backend/tests/test_sync.py::test_personal_device_can_only_punch_and_read_its_employee PASSED [ 85%]
+backend/tests/test_sync.py::test_sequence_regression_is_rejected_but_does_not_block PASSED [ 87%]
+backend/tests/test_sync.py::test_punch_id_reuse_is_rejected PASSED       [ 89%]
+backend/tests/test_sync.py::test_revoked_device_cannot_write PASSED      [ 91%]
+backend/tests/test_sync.py::test_concurrent_workers_same_op_produce_one_effect PASSED [ 93%]
+backend/tests/test_sync.py::test_concurrent_devices_same_location_get_unique_contiguous_revisions PASSED [ 95%]
+backend/tests/test_sync.py::test_pull_pagination PASSED                  [ 97%]
+backend/tests/test_sync.py::test_clock_skew_flags_are_persisted PASSED   [100%]
+
+============================= 47 passed in 49.72s =============================

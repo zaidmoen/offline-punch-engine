@@ -45,8 +45,8 @@ class LiveApiTest {
         driver.close(); driver = JdbcSqlDriver(path); store = PunchStore(driver)
         var lose = true
         val lossy = object : SyncApi by api {
-            override fun push(ops: List<JSONObject>, accessToken: String): PushResponse {
-                val r = api.push(ops, accessToken)
+            override fun push(ops: List<JSONObject>, accessToken: String, traceparent: String?): PushResponse {
+                val r = api.push(ops, accessToken, traceparent)
                 if (lose) { lose = false; throw java.io.IOException("response lost") }
                 return r
             }
@@ -59,6 +59,43 @@ class LiveApiTest {
         assertEquals(3, synced.map { it.rev }.toSet().size, "one authoritative revision per punch, no duplicates")
         assertEquals(0, store.counts().values.sum())
         driver.close(); dir.deleteRecursively()
+    }
+
+    /** Event-driven read path against the real API: B punches, A learns via SSE and pulls, no polling. */
+    @Test fun serverSentEventsDeliverOtherDevicesPunchesWithoutPolling() {
+        Assumptions.assumeTrue(base.isNotEmpty(), "API_URL not set: live test skipped, not faked")
+        val dir = Files.createTempDirectory("live-sse").toFile()
+        val api = HttpSyncApi(base)
+        fun device(name: String): Triple<PunchStore, AuthManager, JdbcSqlDriver> {
+            val driver = JdbcSqlDriver(File(dir, "$name.sqlite").absolutePath)
+            val auth = AuthManager(api, InMemoryTokenStore()).also { it.enroll(enrollmentCode("loc-a2"), name) }
+            return Triple(PunchStore(driver), auth, driver)
+        }
+        val (storeA, authA, driverA) = device("watcher")
+        val (storeB, authB, driverB) = device("writer")
+        val metrics = SyncMetrics()
+        val engineA = SyncEngine(storeA, storeA, api, authA, observer = metrics)
+        val coordinator = SyncCoordinator({ c, t -> engineA.syncOnce(c, t) }, EventDrivenStrategy(fallbackPollMs = 600_000),
+            ExecutorTaskScheduler(), storeA::diagnostics, observer = metrics)
+        coordinator.start()
+        val listener = SseChangeListener(base, authA, coordinator::trigger)
+        listener.start()
+        try {
+            val deadline = System.currentTimeMillis() + 10_000
+            while (!coordinator.currentConditions.notificationsConnected && System.currentTimeMillis() < deadline) Thread.sleep(20)
+            assertTrue(coordinator.currentConditions.notificationsConnected, "stream connected")
+            Thread.sleep(300)
+            val id = storeB.recordPunch("e101", "CLOCK_IN")
+            val committed = System.currentTimeMillis()
+            assertEquals(SyncOutcome.UpToDate, SyncEngine(storeB, api, authB).syncOnce())
+            while (storeA.punches().none { it.punchId == id } && System.currentTimeMillis() < committed + 10_000) Thread.sleep(10)
+            val latency = System.currentTimeMillis() - committed
+            assertTrue(storeA.punches().any { it.punchId == id && it.status == "SYNCED" }, "watcher received the punch")
+            assertTrue(metrics.counter("notifications_received") >= 2, "hello + changed")
+            println("SSE: punch visible on another device ${latency} ms after the writer started syncing")
+        } finally {
+            listener.stop(); coordinator.stop(); driverA.close(); driverB.close(); dir.deleteRecursively()
+        }
     }
 }
 

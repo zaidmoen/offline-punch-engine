@@ -30,7 +30,10 @@ class FakeServer : SyncApi {
         if (expireTokens) throw ApiException(401, "token_expired")
     }
 
-    override fun push(ops: List<JSONObject>, accessToken: String): PushResponse {
+    var lastTraceparent: String? = null
+
+    override fun push(ops: List<JSONObject>, accessToken: String, traceparent: String?): PushResponse {
+        lastTraceparent = traceparent
         gate(accessToken)
         val results = ops.map { op ->
             val id = op.getString("op_id")

@@ -1,0 +1,10 @@
+# Sync Streams: scope comes only from signed JWT claims (auth.parameter), never from client parameters.
+config:
+  edition: 3
+streams:
+  location_punches:
+    auto_subscribe: true
+    query: SELECT * FROM punches WHERE tenant_id = auth.parameter('tenant_id') AND location_id = auth.parameter('location_id') AND auth.parameter('device_kind') = 'kiosk'
+  my_punches:
+    auto_subscribe: true
+    query: SELECT * FROM punches WHERE tenant_id = auth.parameter('tenant_id') AND employee_id = auth.parameter('employee_id')

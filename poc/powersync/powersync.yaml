@@ -1,0 +1,20 @@
+# Self-hosted PowerSync service for local evaluation only (synthetic credentials).
+replication:
+  connections:
+    - type: postgresql
+      uri: postgresql://powersync_role:powersync-local-only@postgres:5432/projection
+      sslmode: disable
+storage:
+  type: postgresql
+  uri: postgresql://powersync_storage_user:powersync-storage-local-only@postgres:5432/powersync_storage
+  sslmode: disable
+port: 8080
+sync_config:
+  path: sync-config.yaml
+client_auth:
+  # Same JWKS and audience as the write API: one device token serves both.
+  jwks_uri: http://api:8080/.well-known/jwks.json
+  block_local_jwks: false
+  audience: ["punchclock-poc"]
+telemetry:
+  disable_telemetry_sharing: true

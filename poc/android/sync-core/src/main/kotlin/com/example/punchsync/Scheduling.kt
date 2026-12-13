@@ -50,6 +50,12 @@ interface SchedulingStrategy {
     fun syncOn(trigger: SyncTrigger, state: SchedulerState): Boolean
     /** Delay until the next automatic sync after a successful one, or null to wait for a trigger. */
     fun nextDelayMs(state: SchedulerState): Long?
+    /**
+     * Minimum spacing of notification-driven cycles. At high write rates every hint would otherwise
+     * cost one pull per device (measured: more requests than 5 s polling); a short debounce turns a
+     * burst of commits into one pull. 0 = pull on every hint.
+     */
+    fun notificationDebounceMs(): Long = 0
 }
 
 /** Only the "Sync now" button. Useful for kiosks under operator control and as the baseline in tests. */
@@ -70,8 +76,10 @@ class PollingStrategy(private val intervalMs: Long = 30_000) : SchedulingStrateg
 class EventDrivenStrategy(
     private val fallbackPollMs: Long = 5 * 60_000,
     private val disconnectedPollMs: Long = 60_000,
+    private val debounceMs: Long = 2_000,
 ) : SchedulingStrategy {
     override val name = "event_driven"
+    override fun notificationDebounceMs() = debounceMs
     override fun syncOn(trigger: SyncTrigger, state: SchedulerState) = when (trigger) {
         is SyncTrigger.ServerNotification -> trigger.rev > state.cursor  // duplicates and stale hints ignored
         SyncTrigger.Manual, SyncTrigger.PunchRecorded, SyncTrigger.ConnectivityRegained,
@@ -90,6 +98,7 @@ data class AdaptiveConfig(
     val notifiedFallbackMs: Long = 5 * 60_000,
     val activeWindowMs: Long = 2 * 60_000,
     val batteryLowFactor: Long = 4,
+    val notificationDebounceMs: Long = 2_000,
 )
 
 /**
@@ -99,6 +108,7 @@ data class AdaptiveConfig(
  */
 class AdaptiveStrategy(private val config: AdaptiveConfig = AdaptiveConfig()) : SchedulingStrategy {
     override val name = "adaptive"
+    override fun notificationDebounceMs() = config.notificationDebounceMs
 
     override fun syncOn(trigger: SyncTrigger, state: SchedulerState) = when (trigger) {
         is SyncTrigger.ServerNotification -> trigger.rev > state.cursor
@@ -175,6 +185,7 @@ class SyncCoordinator(
     private var stopped = false
     private var timer: Cancellable? = null
     private var timerDueMs = Long.MAX_VALUE
+    private var lastCycleStartMs = Long.MIN_VALUE / 2
     private var cancel: CancellationSignal? = null
     var cyclesStarted = 0
         private set
@@ -191,6 +202,12 @@ class SyncCoordinator(
             observe(t)
             val wants = t is SyncTrigger.Timer || strategy.syncOn(t, stateLocked())
             if (!wants) { rescheduleLocked(); return }
+            // Debounce before the gate: a deferred hint must not consume retry budget.
+            val debounceUntil = lastCycleStartMs + strategy.notificationDebounceMs()
+            if (t is SyncTrigger.ServerNotification && (running || scheduler.nowMs() < debounceUntil)) {
+                if (!running) armLocked(debounceUntil - scheduler.nowMs()) else rerun = rerun ?: t
+                return
+            }
             val skip = gateLocked(t)
             if (skip != null) {
                 observer.onEvent(SyncEvent.SyncSkipped(t.name, skip))
@@ -199,6 +216,7 @@ class SyncCoordinator(
             }
             if (running) { rerun = if (rerun is SyncTrigger.Manual) rerun else t; return }
             running = true
+            lastCycleStartMs = scheduler.nowMs()
             cyclesStarted++
             cancelTimerLocked()
             cancel = CancellationSignal()
@@ -285,13 +303,17 @@ class SyncCoordinator(
         if (stopped || reauthRequired || !conditions.online || running) { cancelTimerLocked(); return }
         val now = scheduler.nowMs()
         val state = stateLocked()
-        val delay = when {
+        val delay: Long? = when {
             retryAtMs > now -> retryAtMs - now
             failures > 0 && state.pendingOps > 0 -> 0L
             else -> strategy.nextDelayMs(state)
         }?.let { maxOf(it, budget?.waitMs(now) ?: 0) }
         if (delay == null) { cancelTimerLocked(); return }
-        val due = now + delay
+        armLocked(delay)
+    }
+
+    private fun armLocked(delay: Long) {
+        val due = scheduler.nowMs() + delay
         if (timer != null && timerDueMs <= due) return
         cancelTimerLocked()
         timerDueMs = due

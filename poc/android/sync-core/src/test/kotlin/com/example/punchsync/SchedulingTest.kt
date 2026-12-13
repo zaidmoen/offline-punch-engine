@@ -113,6 +113,29 @@ class SyncCoordinatorTest {
         assertEquals("timer", runs.last())
     }
 
+    @Test fun notificationBurstsAreDebouncedIntoOnePull() {
+        val c = coordinator(EventDrivenStrategy(debounceMs = 2_000))
+        c.trigger(SyncTrigger.ServerNotification(1)); clock.runReady()         // t=0: pull now
+        clock.advance(300); c.trigger(SyncTrigger.ServerNotification(2)); clock.runReady()
+        clock.advance(300); c.trigger(SyncTrigger.ServerNotification(3)); clock.runReady()
+        assertEquals(1, runs.size, "hints inside the debounce window do not pull immediately")
+        clock.advance(1_400)                                                    // t=2000: one pull for the burst
+        assertEquals(2, runs.size)
+        assertEquals("timer", runs.last())
+    }
+
+    @Test fun debouncedHintsDoNotConsumeTheRetryBudget() {
+        val skipped = mutableListOf<String>()
+        val c = SyncCoordinator(runner, EventDrivenStrategy(debounceMs = 2_000), clock, { diag() },
+            RetryBudget(maxAttempts = 30, windowMs = 600_000), SyncObserver { e -> if (e is SyncEvent.SyncSkipped) skipped += e.reason })
+        c.start()
+        repeat(60) { i -> c.trigger(SyncTrigger.ServerNotification(i + 1L)); clock.runReady(); clock.advance(500) }
+        // 60 hints in 30 s: about one pull per 2 s. If deferred hints consumed budget slots, the
+        // budget of 30 would be gone after 15 s and pulls would stop.
+        assertEquals(emptyList(), skipped)
+        assertTrue(runs.size in 14..16, "one pull per debounce window: ${runs.size}")
+    }
+
     @Test fun triggersDuringACycleAreCoalescedIntoOneFollowUp() {
         lateinit var c: SyncCoordinator
         val nested = SyncRunner { _, trigger ->

@@ -6,6 +6,7 @@ import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.nio.file.Files
+import java.time.Instant
 import java.util.concurrent.TimeUnit
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -104,6 +105,10 @@ object CrashChild {
     @JvmStatic fun main(args: Array<String>) {
         val store = PunchStore(JdbcSqlDriver(args[0]))
         repeat(args[1].toInt()) { store.recordPunch("e100", if (it % 2 == 0) "CLOCK_IN" else "CLOCK_OUT") }
+        if (args.getOrNull(2) == "mid-upload") {
+            val batch = store.claimBatch(10)              // ops are UPLOADING
+            File(args[0] + ".sent").writeText(batch.first().body.toString())  // first op reached the server
+        }
         Runtime.getRuntime().halt(137) // like SIGKILL: no finally blocks, no connection close
     }
 }
@@ -119,5 +124,22 @@ class ProcessKillTest {
         val store = PunchStore(JdbcSqlDriver(path))
         assertEquals(5, store.counts()[OutboxState.PENDING])
         assertEquals((1L..5L).toList(), store.pendingBatch(10).map { it.getLong("seq") })
+    }
+
+    /** Real OS-level kill while a batch is claimed for upload (state UPLOADING, outcome unknown). */
+    @Test fun processKilledMidUploadRecoversAndSyncsExactlyOnce() {
+        val path = File(Files.createTempDirectory("kill-upload").toFile(), "k.sqlite").absolutePath
+        val java = File(System.getProperty("java.home"), "bin/java").absolutePath
+        val p = ProcessBuilder(java, "-cp", System.getProperty("java.class.path"), "com.example.punchsync.CrashChild", path, "5", "mid-upload")
+            .inheritIO().start()
+        assertTrue(p.waitFor(60, TimeUnit.SECONDS))
+        assertEquals(137, p.exitValue())
+        val server = FakeServer()
+        server.push(listOf(org.json.JSONObject(File("$path.sent").readText())), "at")  // the server had committed op 1
+        val store = PunchStore(JdbcSqlDriver(path))
+        assertEquals(5, store.diagnostics().byState[OpState.PENDING], "UPLOADING ops recovered to PENDING")
+        val tokens = InMemoryTokenStore(StoredTokens("at", "rt", Instant.now().plusSeconds(600)))
+        assertEquals(SyncOutcome.UpToDate, SyncEngine(store, server, AuthManager(server, tokens)).syncOnce())
+        assertEquals((1L..5L).toList(), server.journal.map { it.getLong("seq") }, "one effect per op, FIFO")
     }
 }

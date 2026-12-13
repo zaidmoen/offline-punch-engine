@@ -176,6 +176,21 @@ final class HardeningTests: XCTestCase {
         XCTAssertTrue(c.isReauthRequired)
     }
 
+    func testNotificationBurstsAreDebounced() async throws {
+        let clock = VirtualScheduler()
+        var runs: [String] = []
+        let diag = OutboxDiagnostics(byState: [:], oldestUnacknowledgedAgeMs: nil, maxAttempts: 0, stuck: 0, cursor: 0)
+        let c = SyncCoordinator(runner: { t in runs.append(t); return .upToDate }, strategy: EventDrivenStrategy(notificationDebounceMs: 2_000),
+                                scheduler: clock, status: { diag }, budget: nil)
+        c.start()
+        c.trigger(.serverNotification(rev: 1)); await clock.runReady()
+        await clock.advance(300); c.trigger(.serverNotification(rev: 2)); await clock.runReady()
+        await clock.advance(300); c.trigger(.serverNotification(rev: 3)); await clock.runReady()
+        XCTAssertEqual(runs.count, 1)
+        await clock.advance(1_400)
+        XCTAssertEqual(runs, ["server_notification", "timer"])
+    }
+
     /// Strategy contract (Liskov): every strategy converges to the same server state.
     func testEveryStrategyPreservesCorrectness() async throws {
         let strategies: [SchedulingStrategy] = [ManualStrategy(), PollingStrategy(), EventDrivenStrategy(), AdaptiveStrategy()]

@@ -69,7 +69,11 @@ public protocol SchedulingStrategy {
     var name: String { get }
     func syncOn(_ trigger: SyncTrigger, _ state: SchedulerState) -> Bool
     func nextDelayMs(_ state: SchedulerState) -> Int64?
+    /// Minimum spacing of notification-driven cycles (a burst of hints becomes one pull).
+    var notificationDebounceMs: Int64 { get }
 }
+
+public extension SchedulingStrategy { var notificationDebounceMs: Int64 { 0 } }
 
 public struct ManualStrategy: SchedulingStrategy {
     public init() {}
@@ -87,9 +91,10 @@ public struct PollingStrategy: SchedulingStrategy {
 }
 
 public struct EventDrivenStrategy: SchedulingStrategy {
-    public var fallbackPollMs: Int64 = 300_000, disconnectedPollMs: Int64 = 60_000
-    public init(fallbackPollMs: Int64 = 300_000, disconnectedPollMs: Int64 = 60_000) {
+    public var fallbackPollMs: Int64 = 300_000, disconnectedPollMs: Int64 = 60_000, notificationDebounceMs: Int64 = 2_000
+    public init(fallbackPollMs: Int64 = 300_000, disconnectedPollMs: Int64 = 60_000, notificationDebounceMs: Int64 = 2_000) {
         self.fallbackPollMs = fallbackPollMs; self.disconnectedPollMs = disconnectedPollMs
+        self.notificationDebounceMs = notificationDebounceMs
     }
     public let name = "event_driven"
     public func syncOn(_ t: SyncTrigger, _ s: SchedulerState) -> Bool {
@@ -105,7 +110,7 @@ public struct EventDrivenStrategy: SchedulingStrategy {
 public struct AdaptiveConfig {
     public var pendingRetryMs: Int64 = 2_000, activePullMs: Int64 = 15_000, idlePullMs: Int64 = 60_000
     public var backgroundPullMs: Int64 = 900_000, notifiedFallbackMs: Int64 = 300_000
-    public var activeWindowMs: Int64 = 120_000, batteryLowFactor: Int64 = 4
+    public var activeWindowMs: Int64 = 120_000, batteryLowFactor: Int64 = 4, notificationDebounceMs: Int64 = 2_000
     public init() {}
 }
 
@@ -113,6 +118,7 @@ public struct AdaptiveStrategy: SchedulingStrategy {
     public let config: AdaptiveConfig
     public init(config: AdaptiveConfig = AdaptiveConfig()) { self.config = config }
     public let name = "adaptive"
+    public var notificationDebounceMs: Int64 { config.notificationDebounceMs }
     public func syncOn(_ t: SyncTrigger, _ s: SchedulerState) -> Bool {
         switch t {
         case let .serverNotification(rev): return rev > s.cursor
@@ -175,6 +181,7 @@ public final class SyncCoordinator {
     private var stopped = false
     private var timer: Cancellable?
     private var timerDueMs = Int64.max
+    private var lastCycleStartMs = Int64.min / 2
     public private(set) var cyclesStarted = 0
 
     public init(runner: @escaping Runner, strategy: SchedulingStrategy, scheduler: TaskScheduler,
@@ -194,12 +201,19 @@ public final class SyncCoordinator {
         observe(t)
         let wants = t == .timer || strategy.syncOn(t, stateLocked())
         if !wants { rescheduleLocked(); lock.unlock(); return }
+        // Debounce before the gate: a deferred hint must not consume retry budget.
+        let debounceUntil = lastCycleStartMs + strategy.notificationDebounceMs
+        if case .serverNotification = t, running || scheduler.nowMs() < debounceUntil {
+            if !running { armLocked(debounceUntil - scheduler.nowMs()) } else if rerun == nil { rerun = t }
+            lock.unlock(); return
+        }
         if let skip = gateLocked(t) {
             observer?.onEvent(.syncSkipped(trigger: t.name, reason: skip))
             rescheduleLocked(); lock.unlock(); return
         }
         if running { rerun = (rerun == .manual) ? rerun : t; lock.unlock(); return }
         running = true
+        lastCycleStartMs = scheduler.nowMs()
         cyclesStarted += 1
         cancelTimerLocked()
         lock.unlock()
@@ -273,8 +287,11 @@ public final class SyncCoordinator {
         else if failures > 0 && state.pendingOps > 0 { base = 0 }
         else { base = strategy.nextDelayMs(state) }
         guard let b = base else { cancelTimerLocked(); return }
-        let delay = max(b, budget?.waitMs(now) ?? 0)
-        let due = now + delay
+        armLocked(max(b, budget?.waitMs(now) ?? 0))
+    }
+
+    private func armLocked(_ delay: Int64) {
+        let due = scheduler.nowMs() + delay
         if timer != nil && timerDueMs <= due { return }  // never postpone an armed safety-net timer
         cancelTimerLocked()
         timerDueMs = due

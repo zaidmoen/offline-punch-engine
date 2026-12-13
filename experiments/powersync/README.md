@@ -1,4 +1,6 @@
 # PowerSync + DynamoDB feasibility spike
+
+> **Superseded** by [`poc/`](../../poc) on branch `feat/offline-sync-final-validation`, which adds full auth, CDC checkpoints/replay/reconciliation, a running PowerSync service, native Kotlin/Swift engines and the final evaluation ([docs/final-recommendation.md](../../docs/final-recommendation.md)). Kept for history.
 Independent synthetic engineering experiment. No production deployment, proprietary implementation, or real employee data. Existing prototype remains untouched.
 
 ## Architecture

@@ -4,7 +4,8 @@ plugins {
     kotlin("jvm")
     application
 }
-kotlin { jvmToolchain(17) }
+java { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
+kotlin { compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17) } }
 dependencies {
     implementation(project(":sync-core"))
     implementation("com.powersync:core:1.16.3")

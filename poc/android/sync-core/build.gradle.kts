@@ -1,6 +1,7 @@
 // Pure Kotlin/JVM sync engine. Android uses the same sources with AndroidSqlDriver and Keystore storage.
 plugins { kotlin("jvm") }
-kotlin { jvmToolchain(17) }
+java { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
+kotlin { compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17) } }
 dependencies {
     // org.json is part of the Android framework; JVM consumers (tests, powersync-check) add the jar.
     compileOnly("org.json:json:20240303")

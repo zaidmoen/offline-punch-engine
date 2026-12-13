@@ -1,44 +1,112 @@
-# ADR-001 — Offline synchronization without AppSync
+# Architecture
 
-Status: implemented as a reviewable prototype; execution verification pending.
+Status: proof of concept, synthetic data only. Code in [`poc/`](../poc). Earlier prototypes are kept for reference:
+[ADR-001 (TypeScript/PostgreSQL prototype)](adr/ADR-001-typescript-prototype.md) and the
+[first PowerSync spike](../experiments/powersync/README.md), which this POC supersedes.
 
-## Protocol
+## Problem
 
-SQLite WAL with synchronous=FULL, one connection and serialized BEGIN IMMEDIATE transactions. A punch is an immutable observation, with a UUIDv7 and installation-scoped positive sequence. The local outbox is durable until the server projection has been installed. No optimistic overlay.
+Employees punch in and out on shared kiosks (tablets) and on personal phones (TeamHub). Devices are often offline.
+DynamoDB is the source of truth today, with clients syncing through AWS AppSync. The question is whether PowerSync can
+replace AppSync, given that **PowerSync cannot replicate from DynamoDB**
+([supported sources](https://docs.powersync.com/configuration/source-db/setup): Postgres, MongoDB, MySQL, SQL Server, Convex).
 
-- T1: validate, write event, advance sequence; only then show Recorded.
-- T2: persist request ID and FIFO membership of at most 100 events. A zero-member refresh uses the same protocol.
-- T3: authenticate, acquire installation lock, acquire sorted location/employee advisory locks, insert/classify, replay, build one-statement full snapshot; commit before HTTP 200.
-- T4: validate response and exact acknowledgments, replace records and metadata, delete batch memberships before corresponding outbox rows, clear active batch in one transaction.
-- T5: persist permanent rejection, keeping all pending events and the active batch.
+## Options built and measured
 
-Retries use the same request and event IDs. Only one worker operates per installation. The database rejects reused sequence numbers or mismatched event identities. Network/5xx/protocol failures retry with bounded exponential jitter. Definitive 400/401/403/409/422 responses block sync and require operator investigation. Further punches remain durable. No automatic destructive reset.
+| | Write path | Read path | Extra infrastructure |
+|---|---|---|---|
+| A. AppSync (today) | GraphQL mutation → resolver → DynamoDB | GraphQL query + WebSocket subscription; Amplify DataStore offline cache | none (managed) |
+| B. PowerSync + PG projection | Native SDK CRUD queue → **punch write API** → DynamoDB | DynamoDB Streams → CDC projector → PostgreSQL → PowerSync service → SDK SQLite | PostgreSQL (logical replication), CDC Lambda, PowerSync service + bucket storage |
+| C. Custom sync layer | Native SQLite outbox → **punch write API** → DynamoDB | Same API: `GET /v1/sync/pull?cursor=` reads the DynamoDB journal directly | none beyond the API |
 
-## Invariants and assumptions
+B and C share the same write API, authentication and DynamoDB model, so the comparison isolates the read path.
 
-I1: every acknowledged punch is durable in outbox or journal (or both).
-I2: unique event ID and installation/sequence constraints imply one immutable server observation per accepted punch.
-I3: singleton active batch and immutable membership.
-I4: same ordered history => same logical projection.
-I5: after successful sync and server quiescence, the local snapshot matches server scope.
-X: an event in the local outbox is not represented in the installed snapshot, assuming one active client database per installation and no external submits using that identity. Subsequent batches are not sent before earlier installation. Every successful installation removes precisely the acknowledged events atomically.
+## High-level system (as built)
 
-The server stores raw observations indefinitely in the demo. App role cannot update/delete/truncate journal. Version increases only on changes to an existing projection; versions are not comparable across different replay histories. If a derived record disappears and later reappears, the prototype starts it again at version 1; a production monotonic record lifecycle would need tombstones.
+```mermaid
+flowchart LR
+  subgraph Device["Native client (Kotlin / Swift)"]
+    UI[Punch UI] --> L[(SQLite: outbox + punches + meta)]
+    L --> SE[Sync engine]
+    TS[(Keystore / Keychain tokens)] --> SE
+  end
+  SE -- "POST /v1/sync/push (JWT)" --> API[Punch write + sync API]
+  SE -- "GET /v1/sync/pull?cursor (Option C)" --> API
+  API -- "TransactWriteItems" --> D[(DynamoDB: journal, idempotency, counters)]
+  API -- "strongly consistent Query" --> D
+  D -- "Streams (NEW_IMAGE)" --> CDC[CDC projector<br/>Lambda / local runner]
+  CDC --> PG[(PostgreSQL projection<br/>non-authoritative)]
+  PG -- "logical replication" --> PS[PowerSync service]
+  PS -- "/sync/stream, JWT-scoped buckets (Option B)" --> SDK[PowerSync SDK SQLite]
+  API -. "JWKS" .-> PS
+```
 
-Projection order is (installation ordinal, sequence), not wall time. This is deterministic but not a causal ordering guarantee across tablets. The FSM is pure: OFF+IN opens a record, ON+OUT closes, ON+IN adds EXTRA_IN, OFF+OUT creates ORPHAN_OUT. Negative duration gets CLOCK_ANOMALY. Unknown employees are retained and flagged.
+## Data model (DynamoDB single table, `poc/backend/punchclock/store.py`)
 
-READ COMMITTED plus advisory locks serializes affected employee and installation updates under the assumption every writer follows this protocol. The snapshot query reads one statement-consistent view plus the current transaction's changes, not global serializability.
+| pk | sk | Purpose |
+|---|---|---|
+| `FEED#tenant#location` | `#META` | Revision counter for each location |
+| `FEED#tenant#location` | `REV#000000000042` | **Immutable punch journal**, gap-free per location |
+| `OP#tenant#op_id` | `OP` | Idempotency record: request hash + stored result (no 10-minute limit, unlike `ClientRequestToken`) |
+| `PUNCH#tenant#punch_id` | `PUNCH` | Punch-id uniqueness guard |
+| `TENANT#t` | `EMPSTATE#e` | Derived IN/OUT state (versioned), used only to flag anomalies |
+| `TENANT#t` | `DEVICE#d` | Device: location, kind, status, `last_seq` |
+| `TENANT#t` | `EMP#e`, `LOC#l` | Directory (seeded synthetic data) |
+| `SESSION#sid`, `ENROLL#hash` | | Refresh-token family and enrollment codes (stored as hashes only) |
 
-Server computes business day in location timezone. Scope includes today's records, recent open shifts (24h default), and records closed since start of day. This is a display policy, not payroll policy. Cached data is preserved offline after midnight.
+Each accepted punch is one `TransactWriteItems` call over six items: op, guard, counter, journal, employee state and
+device sequence. It commits completely or not at all.
 
-## Boundaries
+## Invariants (each one is tested)
 
-No AppSync, CRDTs, Kafka, event buses, vector clocks, custom WAL, incremental feeds, or background OS tasks. Sync is triggered manually or while the app is in use (punch, network recovery, foreground, periodic foreground refresh).
+1. **No lost punch.** A punch is durable locally (outbox, one SQLite transaction) before the UI confirms it. It leaves the
+   outbox only after its authoritative revision has been pulled into the local cache.
+   Tests: `SyncEngineTest`, `SyncEngineTests`, `test_model_offline_punches_survive_faults_and_restarts`.
+2. **Effectively-once business effect.** Delivery is at-least-once. The `op_id` idempotency record and the punch-id guard
+   are committed atomically with the journal item, so a duplicate submission returns `DUPLICATE` with the original revision.
+   Tests: `test_lost_response_retry_is_idempotent`, `test_concurrent_workers_same_op_produce_one_effect`, and the model test.
+3. **Gap-free, ordered feed per location.** The revision counter has a conditional update in the same transaction as the
+   journal item, so revisions are 1..N with no holes. That makes the pull cursor safe.
+   Test: `test_concurrent_devices_same_location_get_unique_contiguous_revisions`.
+4. **DynamoDB is the only authority.** The API never writes PostgreSQL. The projection can be truncated and rebuilt.
+   Tests: `test_postgres_is_never_written_by_the_api_path`, `test_projection_recovery_by_backfill_and_reconcile`.
+5. **Tenant isolation.** Scope comes only from verified JWT claims cross-checked against the server-side device record.
+   Request bodies cannot carry a tenant. Tests: `test_tenant_isolation_*`, `test_cross_tenant_*`, `test_powersync_tenant_and_scope_isolation`.
+6. **Append-only journal.** No code path updates or deletes a `REV#` item. The projector treats MODIFY/REMOVE of a punch
+   as an integrity violation and parks it. Corrections would be new events that reference the original.
 
-The original brief describes server-wins stale record edits. This alternative never submits record edits: it submits new immutable observations and replaces the local projection with server state. If direct version-conditional record edits are required, that is a separate API and conflict policy.
+## Domain decisions
 
-The tablet stores its bearer token in Expo SecureStore; SQLite contains only a token reference. The Node test adapter uses synthetic tokens in its SQLite fixture. Production requires TLS and verification of platform credential-storage behavior. Docker credentials/enrollment secret are synthetic only; production needs strong enrollment secrets, access controls, rotation, HTTPS, rate limits, and retention policy. Physical device destruction, backup restoration, multi-device causal ordering, payroll truth, manager corrections, and semantic double-tap deduplication are excluded. Real hardware fsync/power-loss verification remains necessary.
+- **Punches are observations, not commands.** A clock-out without a clock-in, a double clock-in, a negative duration,
+  an out-of-order arrival, a skewed device clock or a late sync is **accepted and flagged**
+  (`ORPHAN_OUT`, `DOUBLE_IN`, `NEGATIVE_DURATION`, `OUT_OF_ORDER`, `CLOCK_SKEW_CORRECTED`, `FUTURE_TIME`, `LATE_SYNC`).
+  Rejecting them would delete real work time recorded offline. Payroll review handles flags; the server never rewrites `device_time`.
+- **Rejections are for authorization and validation only.** The codes are `EMPLOYEE_NOT_FOUND` (the same code for an
+  unknown employee and another tenant's employee), `EMPLOYEE_NOT_AT_LOCATION`, `EMPLOYEE_MISMATCH` (personal device),
+  `INVALID_OP`, `IDEMPOTENCY_KEY_REUSED`, `PUNCH_ID_REUSED` and `SEQ_REGRESSION`. Rejections are persisted, so a retry
+  gets the same answer. Clients quarantine rejected punches and never delete them.
+- **Clock skew.** The client estimates `server_time - device_time` at each pull (NTP-style midpoint) and attaches
+  `clock_offset_ms` to later punches. The server computes `effective_time` and clamps future times to the receive time.
 
-## Test scope
+## SQS decision
 
-Unit and property tests, file-based SQLite restart tests, PostgreSQL Testcontainers integration, and seeded real database simulation. Restart simulation closes/reopens SQLite; it is not a physical power-cut or process-kill proof. Actual test results must come from running the commands/CI, not this document.
+The task said an SQS duplicate-message experiment had been introduced earlier. **No SQS code, configuration or document
+exists on `main` or on any remote branch** (`grep -ri sqs` finds nothing). SQS is not needed:
+
+- On the write path, idempotency is enforced by DynamoDB conditional transactions. A queue would add another at-least-once
+  hop without adding any guarantee.
+- On the CDC path, the DynamoDB Streams event source mapping already provides ordered, retried, at-least-once delivery
+  with `ReportBatchItemFailures` ([Lambda docs](https://docs.aws.amazon.com/lambda/latest/dg/services-ddb-batchfailurereporting.html)).
+  Poison events are parked in `cdc_dead_letters`. If an AWS on-failure destination is required, SQS or S3 may be used
+  **only** as that destination, never as a processing stage.
+
+## Repository layout
+
+```
+poc/backend/        Python 3.12 FastAPI: domain, store (DynamoDB), auth, projection (CDC), reconcile, CLI, tests
+poc/e2e/            HTTP end-to-end tests against the running stack (incl. PowerSync service)
+poc/powersync/      Self-hosted PowerSync config (Sync Streams, JWKS auth)
+poc/android/        Kotlin: sync-core (JVM-tested engine), app (Android wiring), powersync-check (official Kotlin SDK)
+poc/ios/PunchSync/  Swift package: engine + iOS adapters; PowerSyncOption/ (unverified Swift connector)
+poc/compose.yaml    DynamoDB Local, PostgreSQL 16, API, CDC runner, optional PowerSync
+```

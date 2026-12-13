@@ -1,0 +1,23 @@
+# 2026-12-13T07:22:09Z e2e against compose stack incl. self-hosted PowerSync
+============================= test session starts =============================
+platform win32 -- Python 3.12.8, pytest-8.3.5, pluggy-1.7.0 -- <venv>/python.exe
+cachedir: .pytest_cache
+hypothesis profile 'default' -> database=DirectoryBasedExampleDatabase(<repo>/poc/.hypothesis/examples)
+rootdir: <repo>/poc
+plugins: anyio-4.16.0, hypothesis-6.131.15
+collecting ... collected 7 items
+
+e2e/test_stack_e2e.py::test_option_c_pull_path_over_http PASSED
+e2e/test_stack_e2e.py::test_three_stages_are_distinct_and_measured 
+LOCAL EMULATOR, n=20 sequential punches:
+  DynamoDB commit ack      p50=297ms p95=313ms max=328ms
+  + PostgreSQL projection  p50=578ms p95=609ms max=610ms
+  + PowerSync delivered    p50=844ms p95=875ms max=891ms
+PASSED
+e2e/test_stack_e2e.py::test_powersync_tenant_and_scope_isolation PASSED
+e2e/test_stack_e2e.py::test_powersync_incremental_sync_resumes_from_bucket_position PASSED
+e2e/test_stack_e2e.py::test_powersync_rejects_forged_and_expired_tokens PASSED
+e2e/test_stack_e2e.py::test_revocation_gap_between_api_and_powersync PASSED
+e2e/test_stack_e2e.py::test_projection_status_and_reconcile_endpoints PASSED
+
+============================= 7 passed in 29.40s ==============================

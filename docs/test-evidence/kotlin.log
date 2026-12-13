@@ -1,0 +1,27 @@
+# 2026-12-13T07:30:23Z Kotlin sync-core tests (gradle:8.10.2-jdk17 container, live API; re-run after LiveApiTest switched to a JUnit assumption)
+> Task :sync-core:checkKotlinGradlePluginConfigurationErrors SKIPPED
+LiveApiTest > offlineThenOnlineAgainstRealBackend() PASSED
+ProcessKillTest > committedPunchesSurviveAbruptProcessTermination() PASSED
+SyncEngineTest > revokedSessionStopsSyncButKeepsOutbox() PASSED
+SyncEngineTest > failedTransactionLeavesNoPartialLocalState() PASSED
+SyncEngineTest > lostResponseIsRetriedWithoutDuplicateEffect() PASSED
+SyncEngineTest > ackedOpStaysVisibleUntilAuthoritativeRowIsPulled() PASSED
+SyncEngineTest > backoffIsJitteredAndCapped() PASSED
+SyncEngineTest > offlinePunchesSurviveRestartAndSyncInFifoOrder() PASSED
+SyncEngineTest > proactiveRefreshBeforeExpiry() PASSED
+SyncEngineTest > clockOffsetIsMeasuredAndAttachedToLaterPunches() PASSED
+SyncEngineTest > expiredAccessTokenIsRefreshedTransparently() PASSED
+SyncEngineTest > manyPunchesAcrossBatchesAndPages() PASSED
+SyncEngineTest > partialBatchFailureQuarantinesOnlyRejectedOps() PASSED
+BUILD SUCCESSFUL in 1m 16s
+
+# PowerSync Kotlin SDK 1.16.3 check
+PASS: 3 CRUD entries survive restart (found 3)
+PASS: offline rows readable locally in order
+Error: (PowerSync) Error uploading crud: simulated lost response after server commit
+PASS: queue drained and server rows (rev set) replaced local rows after 8574 ms
+PASS: SDK retried the upload after the lost response (4 calls)
+PASS: one authoritative revision per punch: [10, 11, 12]
+PASS: each punch exactly once in the DynamoDB journal
+SDK status: connected=true downloading=false lastSyncedAt=2026-12-13T07:25:17.671Z
+RESULT: PowerSync Kotlin SDK 1.16.3 (JVM) offline->restart->lost-response->sync verified in 8574 ms

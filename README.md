@@ -1,10 +1,39 @@
 # Offline Punch Engine
 
-An independent engineering prototype for a wall-mounted offline-first attendance tablet. React Native + Expo, SQLite, Fastify and PostgreSQL. No AWS AppSync.
+Engineering evaluation of offline-first punch clock sync with **DynamoDB as the source of truth**. It compares AWS
+AppSync, PowerSync fed through a PostgreSQL projection, and a custom sync layer, using native Kotlin and Swift clients.
+Synthetic data only. No company code, data or credentials.
+
+**Recommendation:** build the custom sync layer on DynamoDB; do not adopt PowerSync for this use case. See
+[final recommendation](docs/final-recommendation.md) and the [engineering review](docs/engineering-review.md).
+
+| Document | |
+|---|---|
+| [Architecture](docs/architecture.md) | Options, system diagram, data model, invariants, SQS decision |
+| [Authentication](docs/authentication-flow.md) | Tokens, refresh/revocation, tenant isolation, IdP integration |
+| [Synchronization (write path)](docs/synchronization-flow.md) | The 12-step punch lifecycle, retries, duplicates |
+| [Client data flow (read path)](docs/client-data-flow.md) | How clients receive data in Option C and Option B |
+| [DynamoDB → PowerSync integration](docs/dynamodb-powersync-integration.md) | Streams, projection, checkpoints, replay, reconciliation |
+| [Failure scenarios](docs/failure-scenarios.md) | 27 scenarios, each tied to a test |
+| [Technology comparison](docs/technology-comparison.md) | A vs B vs C; documented vs verified |
+| [Migration strategy](docs/migration-strategy.md) | Shadow, canary, rollback |
+| [Testing report](docs/testing-report.md) | Results and raw logs in [docs/test-evidence](docs/test-evidence) |
+
+Run the POC: see [poc/README.md](poc/README.md) (`poc/scripts/up.sh --powersync && poc/scripts/test.sh`).
+
+Repository history: [`experiments/powersync`](experiments/powersync) is the first PowerSync spike, superseded by `poc/`.
+The TypeScript prototype below is kept as [ADR-001](docs/adr/ADR-001-typescript-prototype.md).
+
+---
+
+## TypeScript prototype (ADR-001)
+
+A wall-mounted offline-first attendance tablet prototype using React Native + Expo, SQLite, Fastify and PostgreSQL,
+with no AWS AppSync. It predates the DynamoDB evaluation and does not use native clients.
 
 > Development status: implementation committed; dependency installation, CI and emulator/hardware verification must be checked before calling this production-ready. Synthetic data only.
 
-## Local setup
+### Local setup
 
 Prerequisites: Node.js 22, pnpm 9, Docker with Compose, Android emulator or compatible Expo development environment.
 
@@ -25,7 +54,7 @@ EXPO_PUBLIC_API_URL=http://10.0.2.2:3000 pnpm tablet
 
 Enroll location **demo** with synthetic secret **demo-enrollment**. Employee IDs 100 and 101 exist. Do not expose the demo service to the public internet. If SDK/native dependency versions drift, use Expo's dependency checker before testing on device.
 
-## Verification
+### Verification
 
 ```sh
 pnpm test
@@ -38,7 +67,7 @@ pnpm sim --runs 10000
 
 Integration/simulation tests start disposable PostgreSQL containers; Docker is required. Simulation seed replay: `pnpm sim --runs 1 --seed 42`.
 
-## Demo
+### Demo
 
 1. Enroll while online, clock in employee 100, synchronize.
 2. Confirm OPEN version 1.
@@ -48,10 +77,10 @@ Integration/simulation tests start disposable PostgreSQL containers; Docker is r
 6. See integration and simulation tests for lost HTTP response and duplicate delivery cases.
 7. Verify exactly two journal rows for the demo installation via PostgreSQL.
 
-## Architecture
+### Architecture
 
-- [ADR and invariants](docs/architecture.md)
-- [Sequence diagram and FSM](docs/diagrams/sync.md)
+- [ADR and invariants](docs/adr/ADR-001-typescript-prototype.md)
+- [Sequence diagram and FSM](docs/adr/ADR-001-sequence.md)
 
 `packages/shared` contains schemas and pure FSM; `packages/client-core` owns SQLite transactions and the sync worker; `apps/server` contains the transactional API and immutable journal; `apps/tablet` is the Expo kiosk.
 

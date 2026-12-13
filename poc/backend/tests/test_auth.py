@@ -60,7 +60,8 @@ def test_forged_and_tampered_tokens_rejected(auth, enroll, keys):
     assert code_of(lambda: auth.verify(none)) == "token_invalid"
     # Payload tampering keeps the old signature
     h, p, s = tokens.access_token.split(".")
-    import base64, json
+    import base64
+    import json
     body = json.loads(base64.urlsafe_b64decode(p + "=="))
     body["location_id"] = "loc-a2"
     p2 = base64.urlsafe_b64encode(json.dumps(body).encode()).decode().rstrip("=")

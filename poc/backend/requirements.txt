@@ -4,3 +4,4 @@ boto3==1.38.18
 psycopg[binary]==3.2.9
 PyJWT[crypto]==2.10.1
 pydantic==2.11.4
+prometheus-client==0.21.1

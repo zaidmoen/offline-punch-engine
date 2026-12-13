@@ -1,0 +1,39 @@
+{
+  "simulated": true,
+  "note": "reference = explicit DataStore-style model, not AppSync",
+  "seed": 23,
+  "events": {
+    "punches": 480,
+    "deliveries": 571,
+    "redeliveries": 91
+  },
+  "candidate_results": {
+    "APPLIED": 480,
+    "DUPLICATE": 91
+  },
+  "missing": {
+    "reference": [],
+    "candidate": []
+  },
+  "duplicate_effects": {
+    "reference": 0,
+    "candidate": 0
+  },
+  "unexpected": {
+    "reference": 0,
+    "candidate": 0
+  },
+  "ordering_inversions_vs_truth": {
+    "reference_arrival_order": 2795,
+    "candidate_revision_order": 2795,
+    "candidate_effective_time_order": 0
+  },
+  "implementations_disagree_on_order": 0,
+  "final_state_differs_from_truth": {
+    "reference": 1,
+    "candidate": 1,
+    "candidate_with_out_of_order_flag": 1
+  },
+  "final_state_reference_vs_candidate": 0,
+  "out_of_order_flags_raised": 325
+}

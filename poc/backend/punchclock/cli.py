@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 
 from .auth import AuthService, KeyRing
 from .config import Settings
@@ -64,7 +65,14 @@ def main(argv: list[str] | None = None) -> None:
     elif args.cmd == "run-cdc":
         arn = store.create_table()
         projector.init_schema()
-        StreamConsumer(s, projector, arn).run_forever()
+        metrics = None
+        if os.getenv("CDC_METRICS_PORT"):
+            from prometheus_client import start_http_server
+
+            from .observability import CdcMetrics
+            metrics = CdcMetrics()
+            start_http_server(int(os.environ["CDC_METRICS_PORT"]), registry=metrics.registry)
+        StreamConsumer(s, projector, arn, metrics=metrics).run_forever()
     elif args.cmd == "backfill":
         print(json.dumps({"projected": backfill(store, projector)}))
     elif args.cmd == "reconcile":

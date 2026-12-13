@@ -1,0 +1,59 @@
+{
+  "scenario": "reconnect-storm_batched-reads_r2",
+  "config": {
+    "devices": 50,
+    "locations": 10,
+    "punches": 100,
+    "batch": 50
+  },
+  "run_id": "da3d5e71",
+  "environment": "local Docker: DynamoDB Local 2.6.0, 1 uvicorn worker",
+  "correctness": {
+    "ops": 5000,
+    "acknowledged": 5000,
+    "applied_or_duplicate": 5000,
+    "rejected": 0,
+    "every_op_exactly_once_gap_free": true,
+    "journal_feeds_with_gaps": 0
+  },
+  "wall_seconds": 130.82,
+  "throughput_ops_per_second": 38.2,
+  "requests": 700,
+  "request_latency_ms": {
+    "p50": 5439.1,
+    "p95": 15762.8,
+    "p99": 24788.0,
+    "max": 31436.4
+  },
+  "drain_seconds": {
+    "p50": 125.2,
+    "max": 130.8
+  },
+  "client_retries_after_deferral": 645,
+  "retry_amplification": 7.0,
+  "http_429": 0,
+  "http_503": 0,
+  "network_errors": 0,
+  "result_statuses": {
+    "APPLIED": 5000,
+    "DUPLICATE": 0,
+    "REJECTED": 0,
+    "RETRY": 645,
+    "NOT_ATTEMPTED": 25034
+  },
+  "server_contention_retries": 9616.0,
+  "server_resources": {
+    "punchclock-poc-api-1": {
+      "cpu_percent_max": 99.7,
+      "cpu_percent_mean": 64.1,
+      "mem_last": "84.2MiB",
+      "samples": 43
+    },
+    "punchclock-poc-dynamodb-1": {
+      "cpu_percent_max": 120.77,
+      "cpu_percent_mean": 113.0,
+      "mem_last": "2.957GiB",
+      "samples": 43
+    }
+  }
+}

@@ -1,0 +1,8 @@
+# 2026-12-13T16:53:03Z chaos: real container kill / pause / stop (CHAOS=1)
+  killed mid-batch: 64 ops had been committed before the kill, 36 were committed on retry
+PASSED
+chaos/test_chaos.py::test_dynamodb_frozen_requests_time_out_then_resolve_idempotently PASSED
+chaos/test_chaos.py::test_postgres_outage_does_not_block_writes_and_projection_converges PASSED
+chaos/test_chaos.py::test_cdc_interruption_builds_lag_then_recovers_from_checkpoint PASSED
+chaos/test_chaos.py::test_powersync_interruption_resumes_delivery PASSED
+======================== 5 passed in 77.48s (0:01:17) =========================

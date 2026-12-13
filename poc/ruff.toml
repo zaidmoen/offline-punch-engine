@@ -1,0 +1,21 @@
+# Static checks for the Python backend, tests and harnesses (CI runs `ruff check poc`).
+line-length = 130
+target-version = "py312"
+
+[lint]
+select = ["E", "F", "W", "B", "UP", "SIM", "S"]
+ignore = [
+  "S101",   # assert is the test framework
+  "S311",   # random is used for jitter and test data, not cryptography
+  "S105", "S106",  # local-only synthetic keys are named as such (local-admin-key-not-a-secret)
+  "SIM108", "UP040", "UP017", "UP037", "UP038", "E731",  # style-only; keep diffs focused
+  "B008",   # FastAPI dependency defaults
+]
+
+[lint.per-file-ignores]
+"**/tests/**" = ["S", "B017"]
+"e2e/**" = ["S"]
+# Harnesses drive docker and print wide tables; they are tools, not the product.
+"chaos/**" = ["S", "E501"]
+"load/**" = ["S", "E501", "SIM105"]
+"shadow/**" = ["S", "E501"]

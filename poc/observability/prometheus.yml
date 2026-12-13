@@ -1,0 +1,8 @@
+# Optional local observability profile. Scrapes the API and the CDC projector every 5 s.
+global:
+  scrape_interval: 5s
+scrape_configs:
+  - job_name: punch-api
+    static_configs: [{targets: ["api:8080"]}]
+  - job_name: punch-cdc
+    static_configs: [{targets: ["cdc:9101"]}]

@@ -19,6 +19,21 @@ Synthetic data only. No company code, data or credentials.
 | [Migration strategy](docs/migration-strategy.md) | Shadow, canary, rollback |
 | [Testing report](docs/testing-report.md) | Results and raw logs in [docs/test-evidence](docs/test-evidence) |
 
+### Phase II: architecture, reliability and scalability
+
+| Document | |
+|---|---|
+| [Architecture hardening](docs/architecture-hardening.md) | Audit, before/after, ports and adapters, SOLID with code, design patterns |
+| [ADRs 002–007](docs/adr) | Ports and adapters, outbox state machine, event-driven sync, observability, adaptive scheduling, contention |
+| [Adaptive and event-driven sync](docs/adaptive-and-event-driven-sync.md) | Strategies, coordinator rules, SSE hints, polling vs SSE measurements |
+| [Observability and runbook](docs/observability.md) | Metrics, logs, W3C trace context, troubleshooting |
+| [Chaos testing](docs/chaos-testing.md) | Real container kill/pause/stop plus simulated faults |
+| [Performance benchmarks](docs/performance-benchmarks.md) | Load harness, scenarios, A/B of the read-path optimization |
+| [Shadow synchronization](docs/shadow-sync.md) | Safe replay and mismatch report (simulated reference model) |
+| [Security review](docs/security-review.md) | Controls, tests, gaps |
+| [Failure recovery](docs/failure-recovery.md) | Error classes, detectors, procedures |
+| [Production readiness](docs/production-readiness.md) | What is ready, what is not, and what is next |
+
 Run the POC: see [poc/README.md](poc/README.md) (`poc/scripts/up.sh --powersync && poc/scripts/test.sh`).
 
 Repository history: [`experiments/powersync`](experiments/powersync) is the first PowerSync spike, superseded by `poc/`.

@@ -1,0 +1,27 @@
+# Swift PunchSync (swift:6.0 Linux container, live API)
+Test Case 'HardeningTests.testAdaptivePolicyTable' passed (0.013 seconds)
+Test Case 'HardeningTests.testCancelledTaskStopsBetweenStepsAndResumesCleanly' passed (0.046 seconds)
+Test Case 'HardeningTests.testCoordinatorOfflineBackoffBudgetAndReauth' passed (0.012 seconds)
+Test Case 'HardeningTests.testDatabaseRejectsIllegalTransitionsAndSilentDiscards' passed (0.015 seconds)
+Test Case 'HardeningTests.testEveryStrategyPreservesCorrectness' passed (0.397 seconds)
+Test Case 'HardeningTests.testFifoClaimingAndCrashRecovery' passed (0.031 seconds)
+Test Case 'HardeningTests.testNotificationBurstsAreDebounced' passed (0.013 seconds)
+Test Case 'HardeningTests.testPhaseOneDatabaseIsMigrated' passed (0.028 seconds)
+Test Case 'HardeningTests.testTraceContextObserverAndRetryAfter' passed (0.134 seconds)
+	 Executed 9 tests, with 0 failures (0 unexpected) in 0.688 (0.688) seconds
+Test Case 'LiveAPITests.testOfflineRestartLostResponseAgainstRealBackend' passed (0.195 seconds)
+	 Executed 1 test, with 0 failures (0 unexpected) in 0.195 (0.195) seconds
+Swift SSE: punch visible on the other device 1632 ms after the writer started syncing
+Test Case 'LiveSSETests.testServerSentEventsDeliverOtherDevicesPunchesWithoutPolling' passed (2.122 seconds)
+	 Executed 1 test, with 0 failures (0 unexpected) in 2.122 (2.122) seconds
+Test Case 'SyncEngineTests.testAckedStaysVisibleUntilPulled' passed (0.02 seconds)
+Test Case 'SyncEngineTests.testBackoffJitterBounds' passed (0.012 seconds)
+Test Case 'SyncEngineTests.testClockOffsetMeasuredAndAttached' passed (0.019 seconds)
+Test Case 'SyncEngineTests.testExpiredTokenRefreshAndRevocation' passed (0.054 seconds)
+Test Case 'SyncEngineTests.testLostResponseIsRetriedWithoutDuplicateEffect' passed (0.036 seconds)
+Test Case 'SyncEngineTests.testOfflinePunchesSurviveRestartAndSyncInFifoOrder' passed (0.054 seconds)
+Test Case 'SyncEngineTests.testPartialBatchFailureQuarantinesOnlyRejected' passed (0.033 seconds)
+Test Case 'SyncEngineTests.testRolledBackTransactionLeavesNoTrace' passed (0.013 seconds)
+	 Executed 8 tests, with 0 failures (0 unexpected) in 0.242 (0.242) seconds
+	 Executed 19 tests, with 0 failures (0 unexpected) in 3.246 (3.246) seconds
+	 Executed 19 tests, with 0 failures (0 unexpected) in 3.246 (3.246) seconds

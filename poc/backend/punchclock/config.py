@@ -19,6 +19,20 @@ class Settings:
     admin_api_key: str
     max_skew_seconds: int
     late_sync_seconds: int
+    # Hardening (Phase II). Defaults suit local runs and load tests; tighten per environment.
+    push_rate_per_second: float = 20.0
+    push_burst: int = 40
+    pull_rate_per_second: float = 20.0
+    pull_burst: int = 40
+    max_body_bytes: int = 512 * 1024
+    sse_heartbeat_seconds: float = 15.0
+    sse_reconnect_ms: int = 3000
+    sse_max_subscribers: int = 2000
+    metrics_token: str | None = None
+    contention_max_attempts: int = 8
+    contention_base_ms: float = 10.0
+    contention_cap_ms: float = 250.0
+    batch_reads: bool = True
 
     @staticmethod
     def from_env() -> "Settings":
@@ -36,4 +50,17 @@ class Settings:
             admin_api_key=os.getenv("ADMIN_API_KEY", "local-admin-key-not-a-secret"),
             max_skew_seconds=int(os.getenv("MAX_CLOCK_SKEW_SECONDS", "300")),
             late_sync_seconds=int(os.getenv("LATE_SYNC_SECONDS", str(72 * 3600))),
+            push_rate_per_second=float(os.getenv("PUSH_RATE_PER_SECOND", "20")),
+            push_burst=int(os.getenv("PUSH_BURST", "40")),
+            pull_rate_per_second=float(os.getenv("PULL_RATE_PER_SECOND", "20")),
+            pull_burst=int(os.getenv("PULL_BURST", "40")),
+            max_body_bytes=int(os.getenv("MAX_BODY_BYTES", str(512 * 1024))),
+            sse_heartbeat_seconds=float(os.getenv("SSE_HEARTBEAT_SECONDS", "15")),
+            sse_reconnect_ms=int(os.getenv("SSE_RECONNECT_MS", "3000")),
+            sse_max_subscribers=int(os.getenv("SSE_MAX_SUBSCRIBERS", "2000")),
+            metrics_token=os.getenv("METRICS_TOKEN") or None,
+            contention_max_attempts=int(os.getenv("CONTENTION_MAX_ATTEMPTS", "8")),
+            contention_base_ms=float(os.getenv("CONTENTION_BASE_MS", "10")),
+            contention_cap_ms=float(os.getenv("CONTENTION_CAP_MS", "250")),
+            batch_reads=os.getenv("BATCH_READS", "1") != "0",
         )

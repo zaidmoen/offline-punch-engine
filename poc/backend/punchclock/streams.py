@@ -15,14 +15,17 @@ import boto3
 from botocore.exceptions import ClientError
 
 from .config import Settings
+from .observability import CdcMetrics
 from .projection import Projector
 
 log = logging.getLogger("punchclock.streams")
 
 
 class StreamConsumer:
-    def __init__(self, settings: Settings, projector: Projector, stream_arn: str, client=None):
+    def __init__(self, settings: Settings, projector: Projector, stream_arn: str, client=None,
+                 metrics: CdcMetrics | None = None):
         self.projector = projector
+        self.metrics = metrics
         self.arn = stream_arn
         self.client = client or boto3.client("dynamodbstreams", endpoint_url=settings.dynamodb_endpoint)
         self.iterators: dict[str, str] = {}
@@ -75,7 +78,18 @@ class StreamConsumer:
                 raise
             records = resp.get("Records", [])
             if records:
-                total += self.projector.apply_stream_records(records, sid, self.arn)
+                started = time.perf_counter()
+                applied = self.projector.apply_stream_records(records, sid, self.arn)
+                total += applied
+                if self.metrics:
+                    self.metrics.batch_duration.observe(time.perf_counter() - started)
+                    self.metrics.records_applied.inc(applied)
+                    self.metrics.poison.inc(len(records) - applied)
+                    created = records[-1]["dynamodb"].get("ApproximateCreationDateTime")
+                    if hasattr(created, "timestamp"):
+                        created = created.timestamp()
+                    if isinstance(created, (int, float)):
+                        self.metrics.lag_seconds.set(max(0.0, time.time() - created))
             nxt = resp.get("NextShardIterator")
             if nxt:
                 self.iterators[sid] = nxt
@@ -90,6 +104,8 @@ class StreamConsumer:
             try:
                 applied = self.poll_once()
                 self.failures = 0
+                if not applied and self.metrics:
+                    self.metrics.lag_seconds.set(0)  # caught up: nothing left to apply
                 if not applied:
                     time.sleep(idle_sleep)
             except Exception:
@@ -97,6 +113,8 @@ class StreamConsumer:
                 # resume from the durable checkpoint after capped exponential backoff with jitter.
                 self.failures += 1
                 self.iterators.clear()
+                if self.metrics:
+                    self.metrics.poll_failures.inc()
                 delay = random.uniform(0, min(30.0, 0.5 * 2 ** self.failures))
                 log.exception("stream poll failed (attempt %d); retrying in %.1fs", self.failures, delay)
                 time.sleep(delay)

@@ -1,0 +1,12 @@
+# 2026-12-13T16:51:09Z e2e incl. self-hosted PowerSync
+e2e/test_stack_e2e.py::test_option_c_pull_path_over_http PASSED
+  DynamoDB commit ack      p50=1070ms p95=1219ms max=1313ms
+  + PostgreSQL projection  p50=2117ms p95=2328ms max=2344ms
+  + PowerSync delivered    p50=3141ms p95=3469ms max=4062ms
+PASSED
+e2e/test_stack_e2e.py::test_powersync_tenant_and_scope_isolation PASSED
+e2e/test_stack_e2e.py::test_powersync_incremental_sync_resumes_from_bucket_position PASSED
+e2e/test_stack_e2e.py::test_powersync_rejects_forged_and_expired_tokens PASSED
+e2e/test_stack_e2e.py::test_revocation_gap_between_api_and_powersync PASSED
+e2e/test_stack_e2e.py::test_projection_status_and_reconcile_endpoints PASSED
+======================== 7 passed in 110.84s (0:01:50) ========================

@@ -21,9 +21,11 @@ from __future__ import annotations
 import random
 import re
 import time
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
-from typing import Any, Callable
+from typing import Any, Protocol
+from collections.abc import Callable
 
 import boto3
 from boto3.dynamodb.types import TypeDeserializer, TypeSerializer
@@ -31,8 +33,10 @@ from botocore.config import Config
 from botocore.exceptions import ClientError
 from pydantic import ValidationError
 
+from .authorization import PunchAuthorizer
 from .config import Settings
 from .domain import (EmployeeState, Identity, PushOp, decide, iso, op_hash)
+from .errors import BackendUnavailable, classify
 
 _ser, _de = TypeSerializer(), TypeDeserializer()
 REV_WIDTH = 12
@@ -80,13 +84,38 @@ def cancellation_codes(exc: ClientError) -> list[str]:
     return [c.strip() for c in match.group(1).split(",")] if match else []
 
 
+@dataclass(frozen=True)
+class ContentionPolicy:
+    """Server-side retries when another writer moved the location counter or employee state."""
+    max_attempts: int = 8
+    base_seconds: float = 0.01
+    cap_seconds: float = 0.25
+
+    def delay(self, attempt: int) -> float:
+        return random.uniform(0, min(self.cap_seconds, self.base_seconds * 2 ** attempt))
+
+
+class StoreObserver(Protocol):
+    def contention_retry(self) -> None: ...
+
+
 class Store:
-    def __init__(self, settings: Settings, client=None, clock: Callable[[], datetime] | None = None):
+    """DynamoDB adapter for the PunchJournal and Directory ports."""
+
+    def __init__(self, settings: Settings, client=None, clock: Callable[[], datetime] | None = None,
+                 authorizer: PunchAuthorizer | None = None, contention: ContentionPolicy | None = None,
+                 observer: StoreObserver | None = None, batch_reads: bool = True):
         self.s = settings
         self.db = client or boto3.client(
             "dynamodb", endpoint_url=settings.dynamodb_endpoint,
             config=Config(retries={"max_attempts": 3, "mode": "standard"}, connect_timeout=3, read_timeout=10))
         self.clock = clock or (lambda: datetime.now(timezone.utc))
+        self.authorizer = authorizer or PunchAuthorizer(self)
+        self.contention = contention or ContentionPolicy()
+        self.observer = observer
+        # One BatchGetItem for the op record, employee, feed counter and employee state instead of
+        # four sequential GetItems (same consistent reads, fewer round trips). See ADR-007.
+        self.batch_reads = batch_reads
         # Test hook: called before each transaction attempt (fault injection).
         self.before_transact: Callable[[list], None] | None = None
 
@@ -108,6 +137,22 @@ class Store:
         return dec(self.db.get_item(TableName=self.s.table, Key=enc({"pk": pk, "sk": sk}),
                                     ConsistentRead=True).get("Item"))
 
+    def get_many(self, keys: list[tuple[str, str]]) -> dict[tuple[str, str], dict | None]:
+        """Strongly consistent BatchGetItem; retries unprocessed keys, then reports the store as throttled."""
+        out: dict[tuple[str, str], dict | None] = {k: None for k in keys}
+        request: dict[str, Any] = {self.s.table: {"Keys": [enc({"pk": pk, "sk": sk}) for pk, sk in dict.fromkeys(keys)],
+                                                  "ConsistentRead": True}}
+        for attempt in range(6):
+            resp = self.db.batch_get_item(RequestItems=request)
+            for item in resp.get("Responses", {}).get(self.s.table, []):
+                d = dec(item)
+                out[(d["pk"], d["sk"])] = d
+            request = resp.get("UnprocessedKeys") or {}
+            if not request:
+                return out
+            time.sleep(self.contention.delay(attempt))
+        raise BackendUnavailable("throttled", retry_after_seconds=1)
+
     def put(self, item: dict, condition: str | None = None) -> None:
         args: dict[str, Any] = {"TableName": self.s.table, "Item": enc(item)}
         if condition:
@@ -123,6 +168,9 @@ class Store:
         self.put({"pk": f"TENANT#{tenant}", "sk": f"EMP#{employee}", "kind": "employee", "tenant_id": tenant,
                   "employee_id": employee, "locations": sorted(locations), "status": status})
 
+    def employee(self, tenant: str, employee: str) -> dict | None:
+        return self.get(f"TENANT#{tenant}", f"EMP#{employee}")
+
     def location(self, tenant: str, location: str) -> dict | None:
         return self.get(f"TENANT#{tenant}", f"LOC#{location}")
 
@@ -135,9 +183,11 @@ class Store:
                             ExpressionAttributeNames={"#s": "status"}, ExpressionAttributeValues=enc({":s": status}))
 
     # ---------------------------------------------------------------- write path
-    def push(self, ident: Identity, raw_ops: list[Any]) -> list[dict]:
+    def push(self, ident: Identity, raw_ops: list[Any], trace_id: str | None = None) -> list[dict]:
         """Apply ops in FIFO order. Stops at the first retryable failure so a later op never
-        overtakes an earlier one; permanent rejections do not block later independent punches."""
+        overtakes an earlier one; permanent rejections do not block later independent punches.
+        A transient store failure (throttling, outage) becomes RETRY for that op: ops already
+        committed in this batch keep their acknowledgments."""
         results: list[dict] = []
         stopped = False
         for raw in raw_ops:
@@ -145,12 +195,21 @@ class Store:
             if stopped:
                 results.append({"op_id": op_id, "status": "NOT_ATTEMPTED"})
                 continue
-            result = self.push_one(ident, raw)
+            try:
+                result = self.push_one(ident, raw, trace_id)
+            except Unauthorized:
+                raise
+            except Exception as exc:  # noqa: BLE001 - classified below, re-raised when not transient
+                transient = classify(exc)
+                if transient is None:
+                    raise
+                result = {"op_id": op_id, "status": "RETRY", "code": "BACKEND_UNAVAILABLE",
+                          "retry_after_seconds": transient.retry_after_seconds}
             results.append(result)
             stopped = result["status"] == "RETRY"
         return results
 
-    def push_one(self, ident: Identity, raw: Any) -> dict:
+    def push_one(self, ident: Identity, raw: Any, trace_id: str | None = None) -> dict:
         try:
             op = PushOp.model_validate(raw)
         except ValidationError as exc:
@@ -159,20 +218,29 @@ class Store:
                     "detail": exc.errors(include_url=False, include_context=False)[:3]}
         digest = op_hash(op)
         op_pk = f"OP#{ident.tenant_id}#{op.op_id}"
-        existing = self.get(op_pk, "OP")
+        p = op.payload
+        tenant, location = ident.tenant_id, ident.location_id
+        op_key, emp_key = (op_pk, "OP"), (f"TENANT#{tenant}", f"EMP#{p.employee_id}")
+        meta_key, state_key = (feed_pk(tenant, location), "#META"), (f"TENANT#{tenant}", f"EMPSTATE#{p.employee_id}")
+        pre = self.get_many([op_key, emp_key, meta_key, state_key]) if self.batch_reads else None
+        existing = pre[op_key] if pre else self.get(*op_key)
         if existing:
             return self._replay(existing, ident, digest)
-        reason = self._authorize(ident, op)
+        reason = (self.authorizer.authorize(ident, op, employee=pre[emp_key]) if pre
+                  else self.authorizer.authorize(ident, op))
         if reason:
             return self._reject(ident, op, digest, reason)
 
-        p = op.payload
-        tenant, location = ident.tenant_id, ident.location_id
-        for attempt in range(8):
+        for attempt in range(self.contention.max_attempts):
             now = self.clock()
-            meta = self.get(feed_pk(tenant, location), "#META")
+            if pre is None:
+                fresh = self.get_many([meta_key, state_key]) if self.batch_reads else \
+                    {meta_key: self.get(*meta_key), state_key: self.get(*state_key)}
+            else:
+                fresh, pre = pre, None  # first attempt reuses the prefetched items
+            meta = fresh[meta_key]
             rev = (meta["rev"] if meta else 0) + 1
-            raw_state = self.get(f"TENANT#{tenant}", f"EMPSTATE#{p.employee_id}")
+            raw_state = fresh[state_key]
             state = _state(raw_state)
             decision = decide(p, state, now, self.s.max_skew_seconds, self.s.late_sync_seconds)
             result = {"op_id": str(op.op_id), "status": "APPLIED", "rev": rev, "punch_id": str(p.punch_id),
@@ -188,7 +256,7 @@ class Store:
             ns = decision.next_state
             items = [
                 _put({"pk": op_pk, "sk": "OP", "kind": "op", "tenant_id": tenant, "device_id": ident.device_id,
-                      "digest": digest, "result": result, "created_at": iso(now)},
+                      "digest": digest, "result": result, "created_at": iso(now), "trace_id": trace_id},
                      "attribute_not_exists(pk)", table=self.s.table),
                 _put({"pk": f"PUNCH#{tenant}#{p.punch_id}", "sk": "PUNCH", "kind": "punch_guard",
                       "op_id": str(op.op_id), "rev": rev, "location_id": location},
@@ -233,18 +301,10 @@ class Store:
                     if int(dev.get("last_seq", 0)) >= op.seq:
                         return self._reject(ident, op, digest, "SEQ_REGRESSION")
                 # 2/4 or TransactionConflict: another writer moved the counter or employee state.
-                time.sleep(random.uniform(0, 0.01 * 2 ** attempt))
+                if self.observer:
+                    self.observer.contention_retry()
+                time.sleep(self.contention.delay(attempt))
         return {"op_id": str(op.op_id), "status": "RETRY", "code": "CONTENTION"}
-
-    def _authorize(self, ident: Identity, op: PushOp) -> str | None:
-        emp = self.get(f"TENANT#{ident.tenant_id}", f"EMP#{op.payload.employee_id}")
-        if not emp or emp.get("status") != "active":
-            return "EMPLOYEE_NOT_FOUND"  # identical code for other-tenant and unknown employees
-        if ident.location_id not in (emp.get("locations") or []):
-            return "EMPLOYEE_NOT_AT_LOCATION"
-        if ident.device_kind == "personal" and op.payload.employee_id != ident.employee_id:
-            return "EMPLOYEE_MISMATCH"
-        return None
 
     def _reject(self, ident: Identity, op: PushOp, digest: str, code: str) -> dict:
         """Persist a deterministic rejection so a retry returns the same answer."""
@@ -270,17 +330,65 @@ class Store:
 
     # ---------------------------------------------------------------- read path
     def pull(self, ident: Identity, cursor: int, limit: int = 200) -> dict:
-        resp = self.db.query(
-            TableName=self.s.table, ConsistentRead=True, Limit=limit,
-            KeyConditionExpression="pk = :pk AND sk > :from",
-            ExpressionAttributeValues=enc({":pk": feed_pk(ident.tenant_id, ident.location_id),
-                                           ":from": rev_key(cursor)}))
+        try:
+            resp = self._query_feed(ident, cursor, limit)
+        except Exception as exc:  # noqa: BLE001
+            transient = classify(exc)
+            if transient is None:
+                raise
+            raise transient from exc
         items = [dec(i) for i in resp.get("Items", [])]
         next_cursor = items[-1]["rev"] if items else cursor
         if ident.device_kind == "personal":
             items = [i for i in items if i["employee_id"] == ident.employee_id]
         return {"changes": [public_punch(i) for i in items], "cursor": next_cursor,
                 "has_more": "LastEvaluatedKey" in resp, "server_time": iso(self.clock())}
+
+    def _query_feed(self, ident: Identity, cursor: int, limit: int) -> dict:
+        return self.db.query(
+            TableName=self.s.table, ConsistentRead=True, Limit=limit,
+            KeyConditionExpression="pk = :pk AND sk > :from",
+            ExpressionAttributeValues=enc({":pk": feed_pk(ident.tenant_id, ident.location_id),
+                                           ":from": rev_key(cursor)}))
+
+    # ---------------------------------------------------------------- diagnostics (admin only)
+    def op_record(self, tenant: str, op_id: str) -> dict | None:
+        return self.get(f"OP#{tenant}#{op_id}", "OP")
+
+    def journal_gaps(self, tenant: str, location: str) -> dict:
+        """Verify the journal holds exactly revisions 1..head with no gap (reads keys only)."""
+        head = self.head_rev(tenant, location)
+        revs: list[int] = []
+        args: dict[str, Any] = {"TableName": self.s.table, "ConsistentRead": True,
+                                "KeyConditionExpression": "pk = :pk AND begins_with(sk, :p)",
+                                "ProjectionExpression": "sk",
+                                "ExpressionAttributeValues": enc({":pk": feed_pk(tenant, location), ":p": "REV#"})}
+        while True:
+            resp = self.db.query(**args)
+            revs += [int(dec(i)["sk"][4:]) for i in resp.get("Items", [])]
+            if "LastEvaluatedKey" not in resp:
+                break
+            args["ExclusiveStartKey"] = resp["LastEvaluatedKey"]
+        present = set(revs)
+        missing = [r for r in range(1, head + 1) if r not in present]
+        beyond = sorted(r for r in present if r > head)
+        return {"tenant_id": tenant, "location_id": location, "head_rev": head, "journal_items": len(revs),
+                "missing_revs": missing[:100], "revs_beyond_head": beyond[:100],
+                "ok": not missing and not beyond}
+
+    def journal_punch_ids(self, tenant: str, location: str) -> dict[int, str]:
+        """rev -> punch_id for a whole feed (reconciliation; production compares daily checksums)."""
+        out: dict[int, str] = {}
+        args: dict[str, Any] = {"TableName": self.s.table, "ConsistentRead": True,
+                                "KeyConditionExpression": "pk = :pk AND begins_with(sk, :p)",
+                                "ProjectionExpression": "rev, punch_id",
+                                "ExpressionAttributeValues": enc({":pk": feed_pk(tenant, location), ":p": "REV#"})}
+        while True:
+            resp = self.db.query(**args)
+            out.update((i["rev"], i["punch_id"]) for i in map(dec, resp.get("Items", [])))
+            if "LastEvaluatedKey" not in resp:
+                return out
+            args["ExclusiveStartKey"] = resp["LastEvaluatedKey"]
 
     def head_rev(self, tenant: str, location: str) -> int:
         meta = self.get(feed_pk(tenant, location), "#META")

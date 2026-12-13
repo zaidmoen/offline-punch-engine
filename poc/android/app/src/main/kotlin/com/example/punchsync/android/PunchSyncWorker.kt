@@ -15,7 +15,9 @@ import com.example.punchsync.SyncOutcome
 import java.util.concurrent.TimeUnit
 
 /**
- * Automatic sync. WorkManager persists requests across process death and reboot, waits for
+ * Background safety net. The in-process SyncCoordinator handles foreground scheduling; WorkManager
+ * covers process death, reboot and background, where Android does not guarantee exact timing.
+ * WorkManager persists requests across process death and reboot, waits for
  * connectivity (NetworkType.CONNECTED) and applies exponential backoff on Result.retry().
  * Unique work names keep at most one queued sync; the server is idempotent if two overlap.
  */
@@ -24,6 +26,7 @@ class PunchSyncWorker(ctx: Context, params: WorkerParameters) : Worker(ctx, para
         SyncOutcome.UpToDate -> Result.success()
         is SyncOutcome.RetryLater -> Result.retry()
         is SyncOutcome.ReauthRequired -> Result.failure() // supervisor re-enrolls; outbox is kept
+        SyncOutcome.Cancelled -> Result.retry()            // stopped between steps; nothing half-applied
     }
 
     companion object {

@@ -1,5 +1,21 @@
 # Offline Punch Engine
 
+## Current evaluation: PostgreSQL + PowerSync
+
+After review, the requirements changed: **PostgreSQL is the authoritative store** for offline clock data, and
+**PowerSync replaces the AppSync synchronization layer** inside the existing clock architecture (no DynamoDB in the
+offline clock storage layer, no CDC projection).
+
+- Design, answers to the ten evaluation questions, test evidence, recommendation: [docs/postgres-powersync](docs/postgres-powersync/README.md)
+- Working POC and Windows PowerShell commands: [pg-powersync/README.md](pg-powersync/README.md)
+
+Everything below is the **previous evaluation (DynamoDB as the source of truth)**, kept unchanged for historical
+reference. Its recommendation (custom sync on DynamoDB) was made under requirements that no longer apply.
+
+---
+
+## Previous evaluation: DynamoDB as the source of truth
+
 Engineering evaluation of offline-first punch clock sync with **DynamoDB as the source of truth**. It compares AWS
 AppSync, PowerSync fed through a PostgreSQL projection, and a custom sync layer, using native Kotlin and Swift clients.
 Synthetic data only. No company code, data or credentials.

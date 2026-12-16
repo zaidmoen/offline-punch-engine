@@ -1,0 +1,26 @@
+# 2026-12-16T14:22:00.5741082Z end-to-end tests against the compose stack (PostgreSQL + API + PowerSync), incl. container stop/start
+============================= test session starts =============================
+platform win32 -- Python 3.12.8, pytest-8.3.5, pluggy-1.7.0 -- C:\Users\LOQ\offline-punch-engine\pg-powersync\.local\venv\Scripts\python.exe
+rootdir: C:\Users\LOQ\offline-punch-engine\pg-powersync
+plugins: anyio-4.16.0
+collecting ... collected 11 items
+
+e2e/test_stack_e2e.py::test_stream_scope_is_tenant_and_location_from_jwt_only PASSED
+e2e/test_stack_e2e.py::test_forged_expired_and_wrong_audience_tokens_rejected_by_powersync_and_api PASSED
+e2e/test_stack_e2e.py::test_cross_tenant_writes_are_refused PASSED
+e2e/test_stack_e2e.py::test_revoked_device_api_immediately_powersync_until_token_expiry PASSED
+e2e/test_stack_e2e.py::test_lost_response_and_duplicate_delivery_over_http PASSED
+e2e/test_stack_e2e.py::test_concurrent_first_delivery_has_exactly_one_effect PASSED
+e2e/test_stack_e2e.py::test_incremental_sync_after_reconnect_sends_only_changes PASSED
+e2e/test_stack_e2e.py::test_outbox_messages_are_relayed_after_commit PASSED
+e2e/test_stack_e2e.py::test_inbound_offline_clock_sync_reaches_only_that_locations_devices PASSED
+e2e/test_stack_e2e.py::test_postgresql_outage_then_recovery 
+  PowerSync /sync/stream while PostgreSQL is down -> RemoteProtocolError
+
+  PostgreSQL outage: upload refused while down; accepted after restart; PowerSync delivered 43.5s later
+PASSED
+e2e/test_stack_e2e.py::test_powersync_outage_writes_continue_and_stream_catches_up 
+  PowerSync outage: write accepted while down; delivered 0.3s after the service was back
+PASSED
+
+======================== 11 passed in 90.55s (0:01:30) ========================

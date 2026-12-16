@@ -1,0 +1,37 @@
+# 2026-12-16T14:23:50.7557723Z PowerSync Kotlin SDK 1.16.3 (JVM) scenarios; api ACCESS_TOKEN_TTL_SECONDS=60
+PowerSync loadable should be at /tmp/libpowersync-f9d20ba2-eab5-44cb-a09f-1b433d8af38f.linux.so
+SLF4J(W): No SLF4J providers were found.
+SLF4J(W): Defaulting to no-operation (NOP) logger implementation
+SLF4J(W): See https://www.slf4j.org/codes.html#noProviders for further details.
+PASS: 1 initial synchronization — first sync in 1008 ms; 37 employees, 3 forecast clocks, only tenant-a/loc-a1; status=true
+Error: (PowerSync) Error in streamingSync: Connection reset
+Error: (PowerSync) Error uploading crud: Error writing to server
+PASS: 2 offline punch creation (multiple punches, no network) — 3 punches stored locally and queued; 0 on server after 3 s offline
+Error: (PowerSync) Error uploading crud: HTTP 503 simulated_lost_response_after_commit
+PASS: 3 network reconnection + lost API response after commit — converged in 7639 ms after reconnect; 2 upload calls (first response lost); 3 rows in PostgreSQL, no duplicates
+Error: (PowerSync) Error uploading crud: Error writing to server
+PASS: 4 upload interruption (API unreachable, PowerSync reachable) — 2 upload attempts; drained 5022 ms after API came back
+PASS: 5 synchronization to another authorized device — tablet B received tablet A's 3 punches in 201 ms; tenant-b tablet received none
+Error: (PowerSync) Error in streamingSync: Connection reset
+Error: (PowerSync) Error uploading crud: Error writing to server
+PASS: 6 conflicting punches from two devices -> server auto-resolution — converged in 5027 ms: clock_out=2026-12-16T14:24:12Z (earliest) on both tablets, conflict AUTO_RESOLVED, ACTUAL-CLOCK-CONFLICT-001 queued
+PASS: 7 conflict needing user action -> resolved on server -> synced — manager resolution (clock_in=2026-12-16T06:24:19Z) reached both tablets in 203 ms
+PASS: 8 expired credentials -> token refresh while syncing — TTL 60s; waited 95s; 5 refresh(es), 4 credential fetch(es) by the SDK; download+upload kept working (201 ms)
+PASS: 9 cross-tenant access attempt — EMPLOYEE_NOT_FOUND after 202 ms; queue not blocked; local optimistic row reverted by PowerSync
+Error: (PowerSync) Error uploading crud: device unauthorized: device_revoked
+PASS: 10 revoked device — API refuses uploads (device_revoked), refresh refused (device unauthorized: device_revoked); punch kept in local queue. PowerSync stream connected=true until the access token expires (documented gap)
+Error: (PowerSync) Error in streamingSync: Connection reset
+Error: (PowerSync) Error uploading crud: unexpected end of stream on http://127.0.0.1:44423/...
+Error: (PowerSync) Error uploading crud: device unauthorized: device_revoked
+OBSERVED: 11 PowerSync service unreachable from device (API reachable) — upload while PowerSync unreachable=true; converged 5027 ms after it returned; no loss, no duplicate
+
+SUMMARY (run 1dba56): {PASS=10, OBSERVED=1}
+PowerSync loadable should be at /tmp/libpowersync-5225b2fb-5641-4738-854e-f0a67deab8da.linux.so
+PASS: restart phase 1 — 2 punches written offline (b13ead91-ddd6-4390-9190-1ef3a3199eff, 9bb1075c-cd37-4967-9893-c41bda2dcc9f); halting JVM without closing the database
+PowerSync loadable should be at /tmp/libpowersync-540c0512-81cc-4a5a-94c3-337e06eb2bfa.linux.so
+SLF4J(W): No SLF4J providers were found.
+SLF4J(W): Defaulting to no-operation (NOP) logger implementation
+SLF4J(W): See https://www.slf4j.org/codes.html#noProviders for further details.
+PASS: 12 application restart while offline (new process) — queue + rows survived an abrupt JVM halt; uploaded and confirmed 1010 ms after connect
+
+SUMMARY (run 8e8ef5): {PASS=1}

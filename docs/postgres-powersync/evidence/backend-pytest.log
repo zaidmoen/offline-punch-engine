@@ -1,0 +1,38 @@
+# 2026-12-16T14:22:00.5741082Z backend tests (pytest, real PostgreSQL 16 from the compose stack, moto for SNS/SQS)
+============================= test session starts =============================
+platform win32 -- Python 3.12.8, pytest-8.3.5, pluggy-1.7.0 -- C:\Users\LOQ\offline-punch-engine\pg-powersync\.local\venv\Scripts\python.exe
+rootdir: C:\Users\LOQ\offline-punch-engine\pg-powersync\backend
+plugins: anyio-4.16.0
+collecting ... collected 29 items
+
+tests/test_auth.py::test_enrollment_code_is_single_use_and_location_must_exist PASSED [  3%]
+tests/test_auth.py::test_refresh_rotates_and_detects_reuse PASSED        [  6%]
+tests/test_auth.py::test_access_token_expiry PASSED                      [ 10%]
+tests/test_auth.py::test_revoked_device_loses_api_access_and_refresh PASSED [ 13%]
+tests/test_auth.py::test_forged_and_tampered_tokens PASSED               [ 17%]
+tests/test_clocks.py::test_accepted_then_retry_is_duplicate_with_identical_result PASSED [ 20%]
+tests/test_clocks.py::test_lost_response_after_commit_then_retry PASSED  [ 24%]
+tests/test_clocks.py::test_idempotency_key_reuse_with_other_payload_is_rejected PASSED [ 27%]
+tests/test_clocks.py::test_punch_id_reused_under_new_op_is_rejected PASSED [ 31%]
+tests/test_clocks.py::test_cross_tenant_employee_is_rejected_and_nothing_written PASSED [ 34%]
+tests/test_clocks.py::test_concurrent_identical_requests_have_one_effect PASSED [ 37%]
+tests/test_clocks.py::test_conflicting_punches_from_two_devices_concurrently PASSED [ 41%]
+tests/test_clocks.py::test_needs_user_action_conflict_resolved_server_side PASSED [ 44%]
+tests/test_clocks.py::test_database_constraints_hold_without_application_code PASSED [ 48%]
+tests/test_clocks.py::test_failed_transaction_leaves_no_partial_effect PASSED [ 51%]
+tests/test_clocks.py::test_batch_stops_at_retry_to_preserve_device_order PASSED [ 55%]
+tests/test_clocks.py::test_many_offline_punches_in_one_batch PASSED      [ 58%]
+tests/test_domain.py::test_clock_in_then_out PASSED                      [ 62%]
+tests/test_domain.py::test_duplicate_clock_in_from_two_devices_is_order_independent PASSED [ 65%]
+tests/test_domain.py::test_double_in_needs_user_action PASSED            [ 68%]
+tests/test_domain.py::test_orphan_clock_out_needs_user_action PASSED     [ 72%]
+tests/test_domain.py::test_late_offline_shift_arriving_after_a_newer_shift PASSED [ 75%]
+tests/test_domain.py::test_breaks_attach_to_covering_clock_and_dedupe PASSED [ 79%]
+tests/test_domain.py::test_effective_time_rules PASSED                   [ 82%]
+tests/test_integrations.py::test_outbox_relay_publishes_to_existing_topics_and_lpm_updates_queue PASSED [ 86%]
+tests/test_integrations.py::test_publish_failure_keeps_message_for_retry PASSED [ 89%]
+tests/test_integrations.py::test_inbound_offline_settings_employees_and_forecast PASSED [ 93%]
+tests/test_integrations.py::test_lpm_actual_clock_edits_are_not_echoed_back PASSED [ 96%]
+tests/test_integrations.py::test_sqs_consumer_deletes_only_after_commit PASSED [100%]
+
+============================= 29 passed in 6.84s ==============================

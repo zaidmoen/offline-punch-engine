@@ -1,0 +1,24 @@
+# Sync Streams. Tenant and location scope come ONLY from signed JWT claims (auth.parameter); client-supplied
+# parameters are never used, so a device cannot widen its scope. One device = one location (brand); changing
+# location means a new enrollment/token, which re-scopes the streams (today: "clear local storage + subscribe new brand").
+config:
+  edition: 3
+streams:
+  location:
+    auto_subscribe: true
+    query: SELECT * FROM locations WHERE tenant_id = auth.parameter('tenant_id') AND id = auth.parameter('location_id')
+  employees:
+    auto_subscribe: true
+    query: SELECT * FROM employees WHERE tenant_id = auth.parameter('tenant_id') AND location_id = auth.parameter('location_id')
+  forecast_clocks:
+    auto_subscribe: true
+    query: SELECT * FROM forecast_clocks WHERE tenant_id = auth.parameter('tenant_id') AND location_id = auth.parameter('location_id')
+  actual_clocks:
+    auto_subscribe: true
+    query: SELECT * FROM actual_clocks WHERE tenant_id = auth.parameter('tenant_id') AND location_id = auth.parameter('location_id')
+  punches:
+    auto_subscribe: true
+    query: SELECT * FROM punches WHERE tenant_id = auth.parameter('tenant_id') AND location_id = auth.parameter('location_id')
+  clock_conflicts:
+    auto_subscribe: true
+    query: SELECT * FROM clock_conflicts WHERE tenant_id = auth.parameter('tenant_id') AND location_id = auth.parameter('location_id')

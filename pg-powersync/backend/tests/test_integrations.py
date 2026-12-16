@@ -100,3 +100,16 @@ def test_sqs_consumer_deletes_only_after_commit(db, aws):
     assert consume_sqs(db, q, client=sqs, max_batches=1, wait_seconds=0) == 1
     attrs = sqs.get_queue_attributes(QueueUrl=q, AttributeNames=["ApproximateNumberOfMessagesNotVisible"])
     assert attrs["Attributes"]["ApproximateNumberOfMessagesNotVisible"] == "1"  # unknown message left for redrive/DLQ
+
+
+def test_same_location_id_in_two_tenants_is_never_guessed(db):
+    """Location ids are unique per tenant only. A message without group_id is applied only if unambiguous."""
+    with db.connection() as conn:
+        for tenant in ("acme", "globex"):
+            conn.execute("INSERT INTO locations(tenant_id, id, name) VALUES (%s, '1', %s)", (tenant, tenant))
+    emp = {"code": "EMPLOYEE-UPSERT", "data": {"user_id": "u1", "employee_id": "z1", "entries": [{"brand_id": "1"}]}}
+    assert apply_message(db, "amb-1", emp) == "IGNORED"  # brand "1" exists in two tenants: refuse to guess
+    scoped = {**emp, "data": {**emp["data"], "group_id": "globex"}}
+    assert apply_message(db, "amb-2", scoped) == "APPLIED"
+    assert rows(db, "SELECT tenant_id, location_id FROM employees WHERE employee_id='z1'") == \
+        [{"tenant_id": "globex", "location_id": "1"}]

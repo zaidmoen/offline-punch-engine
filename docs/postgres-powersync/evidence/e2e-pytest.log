@@ -1,4 +1,4 @@
-# 2026-12-16T14:22:00.5741082Z end-to-end tests against the compose stack (PostgreSQL + API + PowerSync), incl. container stop/start
+# 2026-12-16T16:04:41.8095480Z end-to-end tests against the compose stack (PostgreSQL + API + PowerSync), incl. container stop/start
 ============================= test session starts =============================
 platform win32 -- Python 3.12.8, pytest-8.3.5, pluggy-1.7.0 -- C:\Users\LOQ\offline-punch-engine\pg-powersync\.local\venv\Scripts\python.exe
 rootdir: C:\Users\LOQ\offline-punch-engine\pg-powersync
@@ -17,10 +17,10 @@ e2e/test_stack_e2e.py::test_inbound_offline_clock_sync_reaches_only_that_locatio
 e2e/test_stack_e2e.py::test_postgresql_outage_then_recovery 
   PowerSync /sync/stream while PostgreSQL is down -> RemoteProtocolError
 
-  PostgreSQL outage: upload refused while down; accepted after restart; PowerSync delivered 43.5s later
+  PostgreSQL outage: upload refused while down; accepted after restart; PowerSync delivered 34.8s later
 PASSED
 e2e/test_stack_e2e.py::test_powersync_outage_writes_continue_and_stream_catches_up 
-  PowerSync outage: write accepted while down; delivered 0.3s after the service was back
+  PowerSync outage: write accepted while down; delivered 0.4s after the service was back
 PASSED
 
-======================== 11 passed in 90.55s (0:01:30) ========================
+======================== 11 passed in 81.62s (0:01:21) ========================

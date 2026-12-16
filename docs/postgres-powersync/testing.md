@@ -13,9 +13,10 @@ Nothing is reported as passed unless it ran.
 
 | Evidence file | Command | Result |
 |---|---|---|
-| [backend-pytest.log](evidence/backend-pytest.log) | `.\scripts\test.ps1` (part 1) | 29 passed |
+| [backend-pytest.log](evidence/backend-pytest.log) | `.\scripts\test.ps1` (part 1) | 30 passed (re-run after the location-key change) |
 | [e2e-pytest.log](evidence/e2e-pytest.log) | `.\scripts\test.ps1` (part 2) | 11 passed |
 | [kotlin-sdk-scenarios.log](evidence/kotlin-sdk-scenarios.log) | `.\scripts\kotlin.ps1` | 11 PASS + 1 OBSERVED (in-process), restart scenario PASS (two processes) |
+| [location-demo.log](evidence/location-demo.log) | `.\scripts\location-demo.ps1` | 27/27 checks OK ([guide](location-demo.md)) |
 
 ## Required scenarios
 

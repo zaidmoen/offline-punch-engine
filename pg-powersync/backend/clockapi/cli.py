@@ -22,7 +22,7 @@ def seed(url: str) -> None:
     with psycopg.connect(url) as conn, conn.transaction():
         for tenant, loc, name in LOCATIONS:
             conn.execute("INSERT INTO locations(id, tenant_id, name, offline_enabled, offline_start_date) "
-                         "VALUES (%s,%s,%s,true,'2020-01-01') ON CONFLICT (id) DO NOTHING", (loc, tenant, name))
+                         "VALUES (%s,%s,%s,true,'2020-01-01') ON CONFLICT (tenant_id, id) DO NOTHING", (loc, tenant, name))
         for tenant, loc, emp, user, name in EMPLOYEES:
             conn.execute("INSERT INTO employees(id, tenant_id, location_id, employee_id, user_id, display_name, position) "
                          "VALUES (%s,%s,%s,%s,%s,%s,'FOH') ON CONFLICT (id) DO NOTHING",

@@ -51,6 +51,12 @@ Run the backend tests (real PostgreSQL) and the end-to-end tests (these stop and
 .\scripts\test.ps1
 ```
 
+Location-based sync demo for review: two SDK devices, location scoping, offline catch-up, a forged token, the same location_id in two tenants, and a safe location switch ([guide](../docs/postgres-powersync/location-demo.md)):
+
+```powershell
+.\scripts\location-demo.ps1
+```
+
 Build the Kotlin client on the official PowerSync SDK, then run the 11 device scenarios and the two-process restart scenario:
 
 ```powershell

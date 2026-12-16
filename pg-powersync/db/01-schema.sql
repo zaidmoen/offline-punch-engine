@@ -7,14 +7,22 @@
 
 -- ------------------------------------------------------------------ directory (written by adapters / seed)
 CREATE TABLE IF NOT EXISTS locations (                       -- [synced] brand + offline settings (CORE_084 / OFFLINE-CLOCK-SYNC-001)
-  id                 text PRIMARY KEY,                       -- = location_id (brand_id)
+  id                 text NOT NULL,                          -- = location_id (brand_id); unique only within a tenant
   tenant_id          text NOT NULL,                          -- group_id
   name               text NOT NULL,
   offline_enabled    boolean NOT NULL DEFAULT false,
   offline_start_date date,
   updated_at         timestamptz NOT NULL DEFAULT now(),
-  UNIQUE (tenant_id, id)
+  PRIMARY KEY (tenant_id, id)                                -- two companies may both have location "1"
 );
+-- Upgrade databases created before location ids were tenant-scoped (old PK was id alone).
+DO $$ BEGIN
+  IF EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'locations_pkey'
+             AND conrelid = 'locations'::regclass AND array_length(conkey, 1) = 1) THEN
+    ALTER TABLE locations DROP CONSTRAINT locations_pkey;
+    ALTER TABLE locations ADD PRIMARY KEY (tenant_id, id);  -- old UNIQUE(tenant_id, id) stays: FKs depend on it
+  END IF;
+END $$;
 
 CREATE TABLE IF NOT EXISTS employees (                       -- [synced] one row per employee per location
   id            text PRIMARY KEY,                            -- tenant:location:employee

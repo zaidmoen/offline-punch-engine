@@ -31,9 +31,15 @@ class UnknownMessage(ValueError):
     pass
 
 
-def _location_tenant(conn, brand_id: str) -> str | None:
-    row = conn.execute("SELECT tenant_id FROM locations WHERE id=%s", (str(brand_id),)).fetchone()
-    return row["tenant_id"] if row else None
+def _location_tenant(conn, brand_id: str, group_id=None) -> str | None:
+    """Tenant of a brand. Brand ids are unique only within a tenant, so a message that omits group_id is applied
+    only when the brand id is unambiguous; otherwise it is ignored rather than guessed."""
+    if group_id:
+        row = conn.execute("SELECT tenant_id FROM locations WHERE tenant_id=%s AND id=%s",
+                           (str(group_id), str(brand_id))).fetchone()
+        return row["tenant_id"] if row else None
+    rows = conn.execute("SELECT tenant_id FROM locations WHERE id=%s LIMIT 2", (str(brand_id),)).fetchall()
+    return rows[0]["tenant_id"] if len(rows) == 1 else None
 
 
 def apply_message(db: Database, message_id: str, body: dict) -> str:
@@ -51,7 +57,7 @@ def apply_message(db: Database, message_id: str, body: dict) -> str:
                 return "IGNORED"
             conn.execute(
                 "INSERT INTO locations(id, tenant_id, name, offline_enabled, offline_start_date) VALUES (%s,%s,%s,%s,%s) "
-                "ON CONFLICT (id) DO UPDATE SET offline_enabled = EXCLUDED.offline_enabled, "
+                "ON CONFLICT (tenant_id, id) DO UPDATE SET offline_enabled = EXCLUDED.offline_enabled, "
                 "offline_start_date = EXCLUDED.offline_start_date, updated_at = now() "
                 "WHERE locations.tenant_id = EXCLUDED.tenant_id",
                 (str(data["brand_id"]), tenant, str(data["brand_id"]), s.get("status") == "ACTIVE", s.get("start_date")))
@@ -60,7 +66,7 @@ def apply_message(db: Database, message_id: str, body: dict) -> str:
             applied = 0
             for entry in data.get("entries", []):
                 brand = str(entry["brand_id"])
-                tenant = _location_tenant(conn, brand)
+                tenant = _location_tenant(conn, brand, entry.get("group_id") or data.get("group_id"))
                 if not tenant:
                     continue  # brand not offline-enabled here: nothing to sync
                 emp = str(data["employee_id"])
@@ -75,7 +81,7 @@ def apply_message(db: Database, message_id: str, body: dict) -> str:
             return "APPLIED" if applied else "IGNORED"
         if code == "FORECAST-CLOCK-UPSERT":
             brand = str(data["brand_id"])
-            tenant = _location_tenant(conn, brand)
+            tenant = _location_tenant(conn, brand, data.get("group_id"))
             if not tenant:
                 return "IGNORED"
             row = conn.execute(
@@ -91,7 +97,7 @@ def apply_message(db: Database, message_id: str, body: dict) -> str:
             return "APPLIED" if row else "STALE"
         if code == "ACTUAL-CLOCK-UPSERT":
             brand = str(data["brand_id"])
-            tenant = _location_tenant(conn, brand)
+            tenant = _location_tenant(conn, brand, data.get("group_id"))
             if not tenant:
                 return "IGNORED"
             cin = datetime.fromisoformat(data["clock_in"]) if data.get("clock_in") else None

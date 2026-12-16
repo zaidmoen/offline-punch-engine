@@ -103,6 +103,7 @@ fun main(args: Array<String>): Unit = runBlocking<Unit> {
     when (args.firstOrNull()) {
         "restart-write" -> restartWrite(File(args[1]))
         "restart-sync" -> restartSync(File(args[1]))
+        "location-demo" -> { locationDemo(); return@runBlocking }
         else -> all()
     }
     println("\nSUMMARY (run $RUN): " + results.groupingBy { it.first }.eachCount())

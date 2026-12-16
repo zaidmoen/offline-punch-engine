@@ -14,6 +14,7 @@ There is no DynamoDB-to-PostgreSQL projection and no CDC worker.
 | [Authentication](authentication.md) | Device auth, JWT, PowerSync auth, expiry, refresh, revocation, tenant isolation; POC vs production |
 | [Consistency](consistency.md) | Exactly-once effects, constraints, lost responses, concurrency, conflict rules |
 | [Assumptions and open questions](assumptions.md) | What the diagram does not document, and the adapters proposed for it |
+| [Location sync demo](location-demo.md) | Two SDK devices: location scoping, moves, offline catch-up, forged token, same location_id in two tenants, safe location switch |
 | [Testing](testing.md) | Scenario-to-test matrix and the raw logs in [evidence/](evidence) |
 | [Setup and demo](../../pg-powersync/README.md) | Local setup and Windows PowerShell commands |
 | [Recommendation](recommendation.md) | Concise engineering recommendation |

@@ -57,9 +57,22 @@ def op(seq, emp, kind="CLOCK_IN"):
                                                                 "device_time": datetime.now(timezone.utc).isoformat()}}
 
 
-def upload(tokens, ops, fault=None, timeout=20):
+def stamp(tokens, ops):
+    """Stamp each op with the capture scope of the token it is sent with, as a protocol-2 client does at punch time.
+    Since Phase 1.1 the stack quarantines legacy (unstamped) ops by default. Ops that already carry `capture` are
+    left unchanged; stamping is deterministic, so a retried batch keeps its request hash."""
+    try:
+        claims = jwt.decode(tokens["access_token"], options={"verify_signature": False})
+    except jwt.PyJWTError:          # deliberately malformed token in an auth test: send as is
+        return ops
+    scope = {"tenant_id": claims["tenant_id"], "location_id": claims["location_id"]}
+    return [o if "capture" in o or not isinstance(o.get("payload"), dict) else {**o, "capture": scope} for o in ops]
+
+
+def upload(tokens, ops, fault=None, timeout=20, legacy=False):
     headers = {"Authorization": "Bearer " + tokens["access_token"], **({"X-Debug-Fault": fault} if fault else {})}
-    return httpx.post(API + "/v1/clock/upload", json={"ops": ops}, headers=headers, timeout=timeout)
+    body = {"ops": ops if legacy else stamp(tokens, ops)}
+    return httpx.post(API + "/v1/clock/upload", json=body, headers=headers, timeout=timeout)
 
 
 def stream_once(token: str, buckets=None, timeout=15.0, parameters=None):
@@ -227,6 +240,15 @@ def test_quarantined_punch_is_stored_server_side_and_never_streamed():
     _, rows, _ = stream_once(t["access_token"])
     assert not any(table == "punch_review_queue" for table, _ in rows)
     assert not any(table == "punches" and row["id"] == o["payload"]["punch_id"] for table, row in rows)
+
+
+def test_legacy_op_is_quarantined_by_the_stack_default():
+    """Invariant (R5): the running stack uses LEGACY_CAPTURE_POLICY=quarantine; an unstamped op is preserved, not
+    applied. NOT RUN."""
+    t = enroll()
+    o = op(1, employee())
+    r = upload(t, [o], legacy=True).json()["results"][0]
+    assert (r["status"], r["code"], r["stored_for_review"]) == ("REJECTED", "CAPTURE_SCOPE_UNKNOWN", True)  # protocol 1
 
 
 # ---------------------------------------------------------------------------------------------------- outages (last)

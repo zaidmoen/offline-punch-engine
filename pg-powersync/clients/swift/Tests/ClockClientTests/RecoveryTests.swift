@@ -27,15 +27,15 @@ final class RecoveryTests: XCTestCase {
         XCTAssertEqual(remaining, 0, "no leak after the last holder leaves")
     }
 
-    // R13: the journal keeps only the request id and survives "restarts" (new instances over the same file).
+    // R13/R17: the journal keeps the request id and a code fingerprint, never the code, across new instances.
     func testEnrollmentJournalIsDurableAndHoldsNoCode() throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("journal-\(UUID().uuidString).json")
         defer { try? FileManager.default.removeItem(at: url) }
-        FileEnrollmentJournal(url: url).begin("rid-1")
-        XCTAssertEqual(FileEnrollmentJournal(url: url).pendingRequestId(), "rid-1")
-        let text = try String(contentsOf: url, encoding: .utf8)
-        XCTAssertEqual(text, #"{"request_id":"rid-1"}"#)
-        FileEnrollmentJournal(url: url).clear()
-        XCTAssertNil(FileEnrollmentJournal(url: url).pendingRequestId())
+        let fp = enrollmentCodeFingerprint(requestId: "rid-1", code: "synthetic-code")
+        try FileEnrollmentJournal(url: url).begin("rid-1", codeFingerprint: fp)
+        XCTAssertEqual(try FileEnrollmentJournal(url: url).pending(), PendingEnrollment(requestId: "rid-1", codeFingerprint: fp))
+        XCTAssertFalse(try String(contentsOf: url, encoding: .utf8).contains("synthetic-code"))
+        try FileEnrollmentJournal(url: url).clear()
+        XCTAssertNil(try FileEnrollmentJournal(url: url).pending())
     }
 }

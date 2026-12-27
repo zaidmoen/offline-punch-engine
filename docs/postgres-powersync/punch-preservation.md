@@ -150,7 +150,7 @@ Admin (read-only): `GET /v1/admin/tenants/{tenant}/punch-reviews?status=NEEDS_RE
 
 | Path | Added work | Expected impact (estimate, not measured) |
 |---|---|---|
-| Every op | 1 PK lookup on `devices` with `FOR SHARE` | Sub-millisecond. The share lock adds a multixact only when several txns of the same device overlap. A device reassignment waits for in-flight ops of that device. |
+| Every op | 1 PK lookup on `devices` with `FOR SHARE` | Not measured (see [transactions-and-locking.md](transactions-and-locking.md) for what is documented vs hypothesised). A device reassignment waits for in-flight ops of that device. |
 | Quarantine | 1 INSERT into `punch_review_queue` (PK + unique + partial index) instead of punch/clock/outbox writes | Cheaper than an applied punch |
 | Applied op | none besides the device read | unchanged |
 

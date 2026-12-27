@@ -119,3 +119,16 @@ Runner changes:
   pair.
 - The pre-capture suites (`test_clocks.py`, `test_integrations.py`) run with the explicit `stable_device` opt-in.
 - The e2e helper stamps capture from the token.
+
+## Phase 1.2: tests written, NOT RUN
+
+Nothing in this section has been executed or compiled locally. CI results, if any, are reported separately, and
+none of the existing workflows covers `pg-powersync/`.
+
+| Finding | Backend | Kotlin | Swift |
+|---|---|---|---|
+| R10 cross-tenant reconnection | — | `SyncGateTest`; scenario 18 extended (blocked clearing: database stays tenant A, deferred and recorded reconnect, app `connect()` and credential fetch refused, no tenant-B rows, tenant-A data intact, `resume()` stays blocked; after export: tenant B activated and synced, recovery OK) | `RecoveryTests.testSyncGate` |
+| R11 enrollment recovery eligibility | `test_no_recovery_once_the_access_token_was_used`, `test_first_use_is_recorded_once_by_api_requests`, `test_first_use_is_recorded_by_refresh`, `test_recovered_session_becomes_ineligible_after_its_first_use` | — | — |
+| R12 per-database locks | — | scenario 27 (a slow enrollment on one database does not block another; registry empty afterwards) | `RecoveryTests.testTransitionLocksArePerDatabaseAndBounded` |
+| R13 initial enrollment recovery | (server path covered by `test_enrollment_recovery.py`) | scenario 28 (lost response after commit, new `AuthClient` instance recovers the same identity, journal holds no code, code stays single-use) | `RecoveryTests.testEnrollmentJournalIsDurableAndHoldsNoCode` |
+| R14 reconnect failures | — | scenario 26 (step failure + reconnect failure recorded with the original kept; `ReconnectFailed` after a good switch; `RETRY_RECONNECT`; `resume()` recovers) | — (logic mirrors Kotlin) |

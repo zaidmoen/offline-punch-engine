@@ -70,7 +70,14 @@ class DeviceScopeStore(private val db: PowerSyncDatabase) {
     suspend fun requireSyncAllowed(tokens: Tokens) {
         val persisted = current()?.tenantId
         val tenant = tokens.scope.tenantId
-        if (!SyncGate.allows(persisted, tenant)) throw TenantTransitionIncomplete(persisted!!, tenant)
+        if (!SyncGate.allows(persisted, tenant)) {
+            val refused = TenantTransitionIncomplete(persisted!!, tenant)
+            RecoveryStatusStore.record(db, RecoveryState.RECONNECT_DEFERRED, "sync", refused)   // observable, written once
+            throw refused
+        }
+        if (RecoveryStatusStore.current(db).state == RecoveryState.RECONNECT_DEFERRED) {
+            RecoveryStatusStore.record(db, RecoveryState.OK, "sync")                          // gate open again
+        }
     }
 
     suspend fun syncAllowed(tokens: Tokens?): Boolean =
@@ -233,10 +240,10 @@ class DeviceReassignment(
                 }
                 clearAndActivate(scopes.current() ?: start)
             } catch (e: Throwable) {
-                reconnectQuietly(reconnect)      // never leave sync disconnected after a failed step
+                reconnectAfterFailure(reconnect, "complete", e)   // records; never connects an unfinished tenant move
                 throw e
             }
-            reconnect()  // state is ACTIVE here; if this throws, the app's normal connect() recovers
+            reconnectAfterSuccess(reconnect, "complete")           // state is ACTIVE; a reconnect failure is surfaced
         }
     }
 
@@ -259,6 +266,7 @@ class DeviceReassignment(
 
     /** After a restart (or any time): finish what needs no user input, report the state, and always reconnect. */
     suspend fun resume(reconnect: suspend () -> Unit): String? = TransitionLocks.withLock(db.identifier) {
+        var stepError: Throwable? = null
         try {
             val s = scopes.current()
             when {
@@ -272,9 +280,15 @@ class DeviceReassignment(
             }
         } catch (e: ReassignmentBlocked) {
             // e.g. UNEXPORTED_UNPRESERVED_RECORDS: the state stays CLEARING; status() tells the app what to do
-        } finally {
-            reconnectQuietly(reconnect)
+            RecoveryStatusStore.record(db, RecoveryState.TRANSITION_FAILED, "resume", e)
+        } catch (e: Throwable) {
+            stepError = e
         }
+        if (stepError != null) {
+            reconnectAfterFailure(reconnect, "resume", stepError)
+            throw stepError
+        }
+        reconnectAfterSuccess(reconnect, "resume")
         scopes.current()?.state
     }
 
@@ -345,10 +359,41 @@ class DeviceReassignment(
         return t.tenantId != s.tenantId || t.locationId != s.locationId || t.deviceId != s.deviceId
     }
 
-    private suspend fun reconnectQuietly(reconnect: suspend () -> Unit) {
+    /**
+     * After a failed step (R1, R10, R14): record the original failure, then reconnect with the stored identity
+     * unless the [SyncGate] refuses it (recorded as RECONNECT_DEFERRED). A reconnect error is recorded and attached to
+     * the original as suppressed; the original is what the caller rethrows. Non-cancellable, no retries.
+     */
+    private suspend fun reconnectAfterFailure(reconnect: suspend () -> Unit, step: String, original: Throwable) {
         withContext(NonCancellable) {
-            // R10: a recovery path never connects a new tenant identity to an unfinished cross-tenant transition.
-            if (scopes.syncAllowed(auth.currentTokens())) runCatching { reconnect() }
+            RecoveryStatusStore.record(db, RecoveryState.TRANSITION_FAILED, step, original)
+            if (!scopes.syncAllowed(auth.currentTokens())) {
+                RecoveryStatusStore.record(db, RecoveryState.RECONNECT_DEFERRED, step, original)
+                return@withContext
+            }
+            try {
+                reconnect()
+            } catch (e: Throwable) {
+                original.addSuppressed(e)
+                RecoveryStatusStore.record(db, RecoveryState.RECONNECT_FAILED, step, original, e)
+            }
+        }
+    }
+
+    /** After a successful step: reconnect if allowed; record OK, DEFERRED, or RECONNECT_FAILED (then throw it). */
+    private suspend fun reconnectAfterSuccess(reconnect: suspend () -> Unit, step: String) {
+        if (!scopes.syncAllowed(auth.currentTokens())) {
+            val cur = scopes.current()
+            RecoveryStatusStore.record(db, RecoveryState.RECONNECT_DEFERRED, step,
+                TenantTransitionIncomplete(cur?.tenantId ?: "?", auth.currentTokens()?.scope?.tenantId ?: "?"))
+            return
+        }
+        try {
+            reconnect()
+            RecoveryStatusStore.record(db, RecoveryState.OK, step)
+        } catch (e: Throwable) {
+            RecoveryStatusStore.record(db, RecoveryState.RECONNECT_FAILED, step, null, e)
+            throw ReconnectFailed(step, e)
         }
     }
 

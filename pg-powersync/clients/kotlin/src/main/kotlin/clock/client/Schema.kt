@@ -49,6 +49,9 @@ val clockSchema = Schema(
     // Local only, single row id='current': why uploads are stalled (UploadHealthStore). OK when absent.
     Table(name = "upload_health", columns = listOf(Column.text("state"), Column.text("detail"), Column.text("since"),
         Column.text("updated_at")), localOnly = true),
+    // Local only, single row id='current': outcome of the library's own reconnect attempts (RecoveryStatusStore).
+    Table(name = "recovery_status", columns = listOf(Column.text("state"), Column.text("step"), Column.text("error"),
+        Column.text("reconnect_error"), Column.text("updated_at")), localOnly = true),
     // Local only, single row id='current': the scope new punches are stamped with, and the reassignment state
     // machine (state ACTIVE | SCOPE_CHANGED | SWITCHING; phase DRAINING | ENROLLING | CLEARING while SWITCHING).
     // Punches are recorded only while state = ACTIVE; the check runs inside the punch's own write transaction.

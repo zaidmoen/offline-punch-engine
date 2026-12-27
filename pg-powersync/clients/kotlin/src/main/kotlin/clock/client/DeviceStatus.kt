@@ -20,6 +20,7 @@ object RequiredAction {
     const val EXPORT_UNPRESERVED_RECORDS = "EXPORT_UNPRESERVED_RECORDS"
     const val RESTORE_COMPATIBLE_BACKEND = "RESTORE_COMPATIBLE_BACKEND"
     const val INVESTIGATE_BACKEND_RESPONSES = "INVESTIGATE_BACKEND_RESPONSES"
+    const val RETRY_RECONNECT = "RETRY_RECONNECT"                    // reconnect failed: call DeviceReassignment.resume()
 }
 
 data class DeviceStatus(
@@ -33,6 +34,7 @@ data class DeviceStatus(
     val pendingUploads: Long,
     val unexportedUnpreservedRecords: Long,
     val upload: UploadHealth,
+    val recovery: RecoveryStatus,
     val requiredAction: String,
     val reason: String,
 )
@@ -48,6 +50,7 @@ class DeviceStatusReporter(private val db: PowerSyncDatabase) {
             "SELECT count(*) FROM rejected_uploads WHERE coalesce(server_preserved, 0) = 0 AND exported_at IS NULL",
         ) { it.getLong(0)!! }
         val upload = UploadHealthStore.current(db)
+        val recovery = RecoveryStatusStore.current(db)
         val state = row?.get(2)
         val phase = row?.get(3)
 
@@ -64,7 +67,10 @@ class DeviceStatusReporter(private val db: PowerSyncDatabase) {
                 RequiredAction.RETRY_ENROLLMENT to "Enrollment did not complete; retry with the same code when online (it is recoverable)."
             state == ScopeState.SWITCHING && phase == SwitchPhase.CLEARING && unexported > 0 ->
                 RequiredAction.EXPORT_UNPRESERVED_RECORDS to "$unexported record(s) exist only on this device; export them before the move."
-            state == ScopeState.SWITCHING -> RequiredAction.COMPLETE_REASSIGNMENT to "Reassignment in progress; complete it."
+            state == ScopeState.SWITCHING -> RequiredAction.COMPLETE_REASSIGNMENT to
+                "Reassignment in progress; complete it.${recovery.error?.let { " Last failure: $it" } ?: ""}"
+            recovery.state == RecoveryState.RECONNECT_FAILED ->
+                RequiredAction.RETRY_RECONNECT to "Sync is not connected: ${recovery.reconnectError} (after ${recovery.step}). Call resume()."
             upload.state == UploadState.INCOMPATIBLE_BACKEND ->
                 RequiredAction.RESTORE_COMPATIBLE_BACKEND to "Uploads paused, punches kept: ${upload.detail}"
             upload.state == UploadState.MALFORMED_ACKNOWLEDGEMENT ->
@@ -76,7 +82,7 @@ class DeviceStatusReporter(private val db: PowerSyncDatabase) {
             scopeState = state, phase = phase,
             activeTenantId = row?.get(0), activeLocationId = row?.get(1),
             observedTenantId = row?.get(4), observedLocationId = row?.get(5),
-            pendingUploads = pending, unexportedUnpreservedRecords = unexported, upload = upload,
+            pendingUploads = pending, unexportedUnpreservedRecords = unexported, upload = upload, recovery = recovery,
             requiredAction = action, reason = reason,
         )
     }

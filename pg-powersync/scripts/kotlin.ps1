@@ -19,6 +19,9 @@ function Invoke-Client([string[]]$ClientArgs) {
 if (-not $SkipBuild) {
     docker run --rm -v "${client}:/src" -v clock-gradle-cache:/home/gradle/.gradle -w /src $image gradle --no-daemon -q installDist
     if ($LASTEXITCODE -ne 0) { throw "Kotlin build failed" }
+    # Pure unit tests (acknowledgement contract); no stack needed.
+    docker run --rm -v "${client}:/src" -v clock-gradle-cache:/home/gradle/.gradle -w /src $image gradle --no-daemon -q test
+    if ($LASTEXITCODE -ne 0) { throw "Kotlin unit tests failed" }
 }
 $ttl = docker compose -f (Join-Path $root "compose.yaml") exec -T api printenv ACCESS_TOKEN_TTL_SECONDS
 "# $((Get-Date).ToUniversalTime().ToString('o')) PowerSync Kotlin SDK 1.16.3 (JVM) scenarios; api ACCESS_TOKEN_TTL_SECONDS=$ttl" | Set-Content $log

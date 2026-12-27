@@ -12,7 +12,9 @@ dependencies {
     implementation("org.json:json:20240303")
     implementation("org.postgresql:postgresql:42.7.4")  // location demo only: shows/edits authoritative rows
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.2")
+    testImplementation(kotlin("test"))   // pure unit tests (no stack): acknowledgement contract
 }
+tasks.test { useJUnitPlatform() }
 application {
     mainClass.set("clock.scenarios.MainKt")
     applicationName = "clock-client"

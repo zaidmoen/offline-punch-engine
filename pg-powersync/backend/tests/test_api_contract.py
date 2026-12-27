@@ -79,3 +79,13 @@ def test_review_listing_is_tenant_scoped(client, settings):
     admin = {"X-Admin-Key": settings.admin_api_key}
     assert len(client.get("/v1/admin/tenants/tenant-a/punch-reviews", headers=admin).json()["reviews"]) == 1
     assert client.get("/v1/admin/tenants/tenant-b/punch-reviews", headers=admin).json()["reviews"] == []
+
+
+@pytest.mark.parametrize("header,expected", [(None, 1), ("1", 1), ("2", 2), ("9", 2), ("abc", 1), ("0", 1)])
+def test_negotiated_protocol_is_echoed(client, settings, header, expected):
+    """Invariant (R2): every response states the protocol its results were rendered with (min(requested, server max))
+    and the server maximum, so a client can refuse acknowledgements rendered for another protocol. NOT RUN."""
+    t = enroll(client, settings)
+    body = upload(client, t, [op(capture={"tenant_id": "tenant-a", "location_id": "loc-a1"})], protocol=header).json()
+    assert body["protocol"] == expected and body["server_protocol"] == 2
+    assert body["results"][0]["status"] == ("QUARANTINED" if expected >= 2 else "REJECTED")

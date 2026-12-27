@@ -1,5 +1,7 @@
 # Final recommendation
 
+> **Historical.** This recommendation assumed DynamoDB as the source of truth. The requirements have since changed (PostgreSQL authoritative, PowerSync replacing AppSync); see [postgres-powersync/recommendation.md](postgres-powersync/recommendation.md). Kept unchanged below for reference.
+
 ## Decision
 
 **Build a custom synchronization layer (Option C) on DynamoDB. Do not adopt PowerSync for the punch clock. Keep

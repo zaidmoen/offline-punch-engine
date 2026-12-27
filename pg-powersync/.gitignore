@@ -1,0 +1,6 @@
+.local/
+__pycache__/
+.pytest_cache/
+clients/kotlin/build/
+clients/kotlin/.gradle/
+clients/kotlin/bin/

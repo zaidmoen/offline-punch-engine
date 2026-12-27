@@ -1,0 +1,68 @@
+# Local, disposable, synthetic-only stack: PostgreSQL (authoritative) + backend API + self-hosted PowerSync.
+# No DynamoDB and no CDC worker: PowerSync reads PostgreSQL's logical replication stream directly.
+#   docker compose up -d --build --wait
+# Ports bind to loopback only.
+name: clock-pg-powersync
+x-api-env: &api-env
+  DATABASE_URL: postgresql://clock:clock-local-only@postgres:5432/clock
+  JWT_ISSUER: clock-poc-local
+  JWT_AUDIENCE: clock-poc
+  JWT_KEY_DIR: /keys
+  ADMIN_API_KEY: local-admin-key-not-a-secret
+  ACCESS_TOKEN_TTL_SECONDS: ${ACCESS_TOKEN_TTL_SECONDS:-600}
+  OUTBOX_RELAY_INTERVAL_SECONDS: "1"
+  FAULT_INJECTION_ENABLED: "1"        # local only: honours X-Debug-Fault for lost-response tests
+services:
+  postgres:
+    image: postgres:16
+    command: ["postgres", "-c", "wal_level=logical", "-c", "max_replication_slots=10", "-c", "max_wal_senders=10"]
+    environment:
+      POSTGRES_USER: clock
+      POSTGRES_PASSWORD: clock-local-only
+      POSTGRES_DB: clock
+    ports: ["127.0.0.1:${POSTGRES_HOST_PORT:-15435}:5432"]
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./db/01-schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+      - ./db/02-powersync.sql:/docker-entrypoint-initdb.d/02-powersync.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U clock -d clock"]
+      interval: 2s
+      retries: 30
+  seed:
+    build: {context: ., dockerfile: backend/Dockerfile}
+    environment: *api-env
+    command: ["python", "-m", "clockapi.cli", "seed"]
+    depends_on:
+      postgres: {condition: service_healthy}
+  api:
+    build: {context: ., dockerfile: backend/Dockerfile}
+    restart: unless-stopped
+    environment: *api-env
+    user: root            # writes the generated dev signing key into the bind mount (local only)
+    volumes: ["./.local/keys:/keys"]
+    ports: ["127.0.0.1:${API_HOST_PORT:-18081}:8080"]
+    depends_on:
+      seed: {condition: service_completed_successfully}
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request;urllib.request.urlopen('http://localhost:8080/.well-known/jwks.json')\""]
+      interval: 2s
+      retries: 30
+  powersync:
+    image: journeyapps/powersync-service@sha256:c08305a4f413291589de54b1b0ab08dcf41cac8eeb6bb07c81713271f65db62d  # v1.31.1, the version verified here
+    # Verified finding: v1.31.1 exits on an uncaught error when PostgreSQL shuts down (storage lock release has no
+    # retry). Like any orchestrator (ECS/Kubernetes), restart it; replication resumes from its slot. See failure docs.
+    restart: unless-stopped
+    command: ["start", "-r", "unified"]
+    environment:
+      POWERSYNC_CONFIG_PATH: /config/powersync.yaml
+    volumes: ["./powersync:/config:ro"]
+    ports: ["127.0.0.1:${POWERSYNC_HOST_PORT:-18091}:8080"]
+    depends_on:
+      api: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD-SHELL", "node -e \"fetch('http://localhost:8080/probes/liveness').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""]
+      interval: 3s
+      retries: 40
+volumes:
+  pgdata:

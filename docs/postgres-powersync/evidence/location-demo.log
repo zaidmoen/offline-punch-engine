@@ -1,0 +1,380 @@
+﻿# 2026-12-16T16:04:01.6279038Z location demo: PostgreSQL 16 + PowerSync Service v1.31.1 + PowerSync Kotlin SDK 1.16.3 (JVM)
+
+SYNC CONFIGURATION (pg-powersync/powersync/sync-config.yaml, unchanged; this demo exercises 'location' and 'employees'):
+  | # Sync Streams. Tenant and location scope come ONLY from signed JWT claims (auth.parameter); client-supplied
+  | # parameters are never used, so a device cannot widen its scope. One device = one location (brand); changing
+  | # location means a new enrollment/token, which re-scopes the streams (today: "clear local storage + subscribe new brand").
+  | config:
+  |   edition: 3
+  | streams:
+  |   location:
+  |     auto_subscribe: true
+  |     query: SELECT * FROM locations WHERE tenant_id = auth.parameter('tenant_id') AND id = auth.parameter('location_id')
+  |   employees:
+  |     auto_subscribe: true
+  |     query: SELECT * FROM employees WHERE tenant_id = auth.parameter('tenant_id') AND location_id = auth.parameter('location_id')
+  |   forecast_clocks:
+  |     auto_subscribe: true
+  |     query: SELECT * FROM forecast_clocks WHERE tenant_id = auth.parameter('tenant_id') AND location_id = auth.parameter('location_id')
+  |   actual_clocks:
+  |     auto_subscribe: true
+  |     query: SELECT * FROM actual_clocks WHERE tenant_id = auth.parameter('tenant_id') AND location_id = auth.parameter('location_id')
+  |   punches:
+  |     auto_subscribe: true
+  |     query: SELECT * FROM punches WHERE tenant_id = auth.parameter('tenant_id') AND location_id = auth.parameter('location_id')
+  |   clock_conflicts:
+  |     auto_subscribe: true
+  |     query: SELECT * FROM clock_conflicts WHERE tenant_id = auth.parameter('tenant_id') AND location_id = auth.parameter('location_id')
+
+Scope comes only from the signed JWT (auth.parameter). A device cannot pass its own tenant/location.
+
+====================================================================================================
+SETUP  reset demo data in PostgreSQL (tenants acme, globex)
+====================================================================================================
+  SQL> INSERT INTO locations(tenant_id, id, name, offline_enabled) VALUES (?,?,?,true) [acme, 1, Acme Downtown]
+  SQL> INSERT INTO locations(tenant_id, id, name, offline_enabled) VALUES (?,?,?,true) [acme, 2, Acme Airport]
+  SQL> INSERT INTO locations(tenant_id, id, name, offline_enabled) VALUES (?,?,?,true) [globex, 1, Globex Main]
+  SQL> INSERT INTO employees(id, tenant_id, location_id, employee_id, display_name) VALUES (?,?,?,?,?) [acme:1:alice, acme, 1, alice, Alice]
+  SQL> INSERT INTO employees(id, tenant_id, location_id, employee_id, display_name) VALUES (?,?,?,?,?) [acme:1:bob, acme, 1, bob, Bob]
+  SQL> INSERT INTO employees(id, tenant_id, location_id, employee_id, display_name) VALUES (?,?,?,?,?) [acme:2:carol, acme, 2, carol, Carol]
+  SQL> INSERT INTO employees(id, tenant_id, location_id, employee_id, display_name) VALUES (?,?,?,?,?) [acme:2:dave, acme, 2, dave, Dave]
+  SQL> INSERT INTO employees(id, tenant_id, location_id, employee_id, display_name) VALUES (?,?,?,?,?) [globex:1:erin, globex, 1, erin, Erin]
+  SQL> INSERT INTO employees(id, tenant_id, location_id, employee_id, display_name) VALUES (?,?,?,?,?) [globex:1:frank, globex, 1, frank, Frank]
+  PostgreSQL employees (authoritative, acme + globex)
+    tenant_id | location_id | employee_id | display_name
+    ----------+-------------+-------------+-------------
+    acme      | 1           | alice       | Alice       
+    acme      | 1           | bob         | Bob         
+    acme      | 2           | carol       | Carol       
+    acme      | 2           | dave        | Dave        
+    globex    | 1           | erin        | Erin        
+    globex    | 1           | frank       | Frank       
+
+====================================================================================================
+STEP 1  Two independent devices: separate SQLite files, separate JWTs
+====================================================================================================
+  SQLite files: /tmp/location-demo17207000634422471564/deviceA.db  /tmp/location-demo17207000634422471564/deviceB.db
+  JWT deviceA: header.kid=YPTVwLwvaNpZCIQa sub=dev_2ab7218e76dc6f92 tenant_id=acme location_id=1 aud=clock-poc exp-iat=600s
+  JWT deviceB: header.kid=YPTVwLwvaNpZCIQa sub=dev_39c9bd430e2aa816 tenant_id=acme location_id=2 aud=clock-poc exp-iat=600s
+  The Sync Streams read ONLY these signed claims: auth.parameter('tenant_id'), auth.parameter('location_id').
+
+====================================================================================================
+STEP 2  Initial sync: A must hold only location 1, B only location 2
+====================================================================================================
+  PostgreSQL employees (authoritative, acme + globex)
+    tenant_id | location_id | employee_id | display_name
+    ----------+-------------+-------------+-------------
+    acme      | 1           | alice       | Alice       
+    acme      | 1           | bob         | Bob         
+    acme      | 2           | carol       | Carol       
+    acme      | 2           | dave        | Dave        
+    globex    | 1           | erin        | Erin        
+    globex    | 1           | frank       | Frank       
+  A SQLite employees (deviceA)
+    tenant_id | location_id | employee_id | display_name
+    ----------+-------------+-------------+-------------
+    acme      | 1           | alice       | Alice       
+    acme      | 1           | bob         | Bob         
+  A SQLite locations (deviceA)
+    tenant_id | location_id | name         
+    ----------+-------------+--------------
+    acme      | 1           | Acme Downtown
+  A PowerSync buckets held by deviceA: [1#employees|0["acme","1"], 1#location|0["acme","1"]]
+  B SQLite employees (deviceB)
+    tenant_id | location_id | employee_id | display_name
+    ----------+-------------+-------------+-------------
+    acme      | 2           | carol       | Carol       
+    acme      | 2           | dave        | Dave        
+  B SQLite locations (deviceB)
+    tenant_id | location_id | name        
+    ----------+-------------+-------------
+    acme      | 2           | Acme Airport
+  B PowerSync buckets held by deviceB: [1#employees|0["acme","2"], 1#location|0["acme","2"]]
+  [OK]   A has exactly acme/1 employees {alice, bob}
+  [OK]   B has exactly acme/2 employees {carol, dave}
+  [OK]   A holds no row of another location/tenant
+  [OK]   B holds no row of another location/tenant
+
+====================================================================================================
+STEP 3a  INSERT employee into acme/1 -> expected: A only
+====================================================================================================
+  SQL> INSERT INTO employees(id, tenant_id, location_id, employee_id, display_name) VALUES (?,?,?,?,?) [acme:1:gina, acme, 1, gina, Gina]
+  [OK]   deviceA received: insert gina (acme/1) (visible in its SQLite 203 ms after commit; polled every 200 ms)
+  [OK]   deviceB did not receive it (unchanged 3 s later)
+  A SQLite employees (deviceA)
+    tenant_id | location_id | employee_id | display_name
+    ----------+-------------+-------------+-------------
+    acme      | 1           | alice       | Alice       
+    acme      | 1           | bob         | Bob         
+    acme      | 1           | gina        | Gina        
+  A SQLite locations (deviceA)
+    tenant_id | location_id | name         
+    ----------+-------------+--------------
+    acme      | 1           | Acme Downtown
+  A PowerSync buckets held by deviceA: [1#employees|0["acme","1"], 1#location|0["acme","1"]]
+  B SQLite employees (deviceB)
+    tenant_id | location_id | employee_id | display_name
+    ----------+-------------+-------------+-------------
+    acme      | 2           | carol       | Carol       
+    acme      | 2           | dave        | Dave        
+  B SQLite locations (deviceB)
+    tenant_id | location_id | name        
+    ----------+-------------+-------------
+    acme      | 2           | Acme Airport
+  B PowerSync buckets held by deviceB: [1#employees|0["acme","2"], 1#location|0["acme","2"]]
+
+====================================================================================================
+STEP 3b  INSERT employee into acme/2 -> expected: B only
+====================================================================================================
+  SQL> INSERT INTO employees(id, tenant_id, location_id, employee_id, display_name) VALUES (?,?,?,?,?) [acme:2:hank, acme, 2, hank, Hank]
+  [OK]   deviceB received: insert hank (acme/2) (visible in its SQLite 202 ms after commit; polled every 200 ms)
+  [OK]   deviceA did not receive it (unchanged 3 s later)
+  A SQLite employees (deviceA)
+    tenant_id | location_id | employee_id | display_name
+    ----------+-------------+-------------+-------------
+    acme      | 1           | alice       | Alice       
+    acme      | 1           | bob         | Bob         
+    acme      | 1           | gina        | Gina        
+  A SQLite locations (deviceA)
+    tenant_id | location_id | name         
+    ----------+-------------+--------------
+    acme      | 1           | Acme Downtown
+  A PowerSync buckets held by deviceA: [1#employees|0["acme","1"], 1#location|0["acme","1"]]
+  B SQLite employees (deviceB)
+    tenant_id | location_id | employee_id | display_name
+    ----------+-------------+-------------+-------------
+    acme      | 2           | carol       | Carol       
+    acme      | 2           | dave        | Dave        
+    acme      | 2           | hank        | Hank        
+  B SQLite locations (deviceB)
+    tenant_id | location_id | name        
+    ----------+-------------+-------------
+    acme      | 2           | Acme Airport
+  B PowerSync buckets held by deviceB: [1#employees|0["acme","2"], 1#location|0["acme","2"]]
+
+====================================================================================================
+STEP 3c  UPDATE an acme/1 employee -> expected: A only
+====================================================================================================
+  SQL> UPDATE employees SET display_name = ? WHERE id = ? [Alice Smith, acme:1:alice]
+  [OK]   deviceA received: update alice -> 'Alice Smith' (visible in its SQLite 205 ms after commit; polled every 200 ms)
+  [OK]   deviceB did not receive it (unchanged 3 s later)
+  A SQLite employees (deviceA)
+    tenant_id | location_id | employee_id | display_name
+    ----------+-------------+-------------+-------------
+    acme      | 1           | alice       | Alice Smith 
+    acme      | 1           | bob         | Bob         
+    acme      | 1           | gina        | Gina        
+  A SQLite locations (deviceA)
+    tenant_id | location_id | name         
+    ----------+-------------+--------------
+    acme      | 1           | Acme Downtown
+  A PowerSync buckets held by deviceA: [1#employees|0["acme","1"], 1#location|0["acme","1"]]
+
+====================================================================================================
+STEP 3d  MOVE an employee from location 1 to location 2 (UPDATE location_id) -> A loses the row, B gains it
+====================================================================================================
+  SQL> UPDATE employees SET location_id = '2' WHERE id = ? [acme:1:bob]
+  [OK]   bob removed from A and added to B (203 ms)
+  PostgreSQL employees (authoritative, acme + globex)
+    tenant_id | location_id | employee_id | display_name
+    ----------+-------------+-------------+-------------
+    acme      | 1           | alice       | Alice Smith 
+    acme      | 1           | gina        | Gina        
+    acme      | 2           | bob         | Bob         
+    acme      | 2           | carol       | Carol       
+    acme      | 2           | dave        | Dave        
+    acme      | 2           | hank        | Hank        
+    globex    | 1           | erin        | Erin        
+    globex    | 1           | frank       | Frank       
+  A SQLite employees (deviceA)
+    tenant_id | location_id | employee_id | display_name
+    ----------+-------------+-------------+-------------
+    acme      | 1           | alice       | Alice Smith 
+    acme      | 1           | gina        | Gina        
+  A SQLite locations (deviceA)
+    tenant_id | location_id | name         
+    ----------+-------------+--------------
+    acme      | 1           | Acme Downtown
+  A PowerSync buckets held by deviceA: [1#employees|0["acme","1"], 1#location|0["acme","1"]]
+  B SQLite employees (deviceB)
+    tenant_id | location_id | employee_id | display_name
+    ----------+-------------+-------------+-------------
+    acme      | 2           | bob         | Bob         
+    acme      | 2           | carol       | Carol       
+    acme      | 2           | dave        | Dave        
+    acme      | 2           | hank        | Hank        
+  B SQLite locations (deviceB)
+    tenant_id | location_id | name        
+    ----------+-------------+-------------
+    acme      | 2           | Acme Airport
+  B PowerSync buckets held by deviceB: [1#employees|0["acme","2"], 1#location|0["acme","2"]]
+
+====================================================================================================
+STEP 4  Device A goes offline; location 1 data changes; A reconnects
+====================================================================================================
+  A disconnected: connected=false
+  SQL> INSERT INTO employees(id, tenant_id, location_id, employee_id, display_name) VALUES (?,?,?,?,?) [acme:1:ivy, acme, 1, ivy, Ivy]
+  SQL> UPDATE employees SET display_name = ? WHERE id = ? [Alice (edited while A offline), acme:1:alice]
+  SQL> DELETE FROM employees WHERE id = ? [acme:1:gina]
+  SQL> UPDATE locations SET name = ? WHERE tenant_id = 'acme' AND id = '1' [Acme Downtown (renamed)]
+  PostgreSQL employees (authoritative, acme + globex)
+    tenant_id | location_id | employee_id | display_name                  
+    ----------+-------------+-------------+-------------------------------
+    acme      | 1           | alice       | Alice (edited while A offline)
+    acme      | 1           | ivy         | Ivy                           
+    acme      | 2           | bob         | Bob                           
+    acme      | 2           | carol       | Carol                         
+    acme      | 2           | dave        | Dave                          
+    acme      | 2           | hank        | Hank                          
+    globex    | 1           | erin        | Erin                          
+    globex    | 1           | frank       | Frank                         
+  A (offline, stale) SQLite employees (deviceA)
+    tenant_id | location_id | employee_id | display_name
+    ----------+-------------+-------------+-------------
+    acme      | 1           | alice       | Alice Smith 
+    acme      | 1           | gina        | Gina        
+  A (offline, stale) SQLite locations (deviceA)
+    tenant_id | location_id | name         
+    ----------+-------------+--------------
+    acme      | 1           | Acme Downtown
+  A (offline, stale) PowerSync buckets held by deviceA: [1#employees|0["acme","1"], 1#location|0["acme","1"]]
+  [OK]   while offline A still shows its last synced state {alice, gina}
+  A (reconnected) SQLite employees (deviceA)
+    tenant_id | location_id | employee_id | display_name                  
+    ----------+-------------+-------------+-------------------------------
+    acme      | 1           | alice       | Alice (edited while A offline)
+    acme      | 1           | ivy         | Ivy                           
+  A (reconnected) SQLite locations (deviceA)
+    tenant_id | location_id | name                   
+    ----------+-------------+------------------------
+    acme      | 1           | Acme Downtown (renamed)
+  A (reconnected) PowerSync buckets held by deviceA: [1#employees|0["acme","1"], 1#location|0["acme","1"]]
+  B SQLite employees (deviceB)
+    tenant_id | location_id | employee_id | display_name
+    ----------+-------------+-------------+-------------
+    acme      | 2           | bob         | Bob         
+    acme      | 2           | carol       | Carol       
+    acme      | 2           | dave        | Dave        
+    acme      | 2           | hank        | Hank        
+  B SQLite locations (deviceB)
+    tenant_id | location_id | name        
+    ----------+-------------+-------------
+    acme      | 2           | Acme Airport
+  B PowerSync buckets held by deviceB: [1#employees|0["acme","2"], 1#location|0["acme","2"]]
+  [OK]   after reconnect A applied insert (ivy), update (alice), delete (gina) and the location rename in 203 ms
+  [OK]   B was not affected by location 1 changes
+
+====================================================================================================
+STEP 5a  Unauthorized: a device presents a forged JWT claiming acme/location 2 (signed with an attacker key)
+====================================================================================================
+  forged claims: tenant_id=acme location_id=2 sub=dev_intruder
+Error: (PowerSync) Error in streamingSync: Received error when connecting to sync stream: {"error":{"code":"PSYNC_S2101","status":401,"description":"signature verification failed","name":"AuthorizationError"}}
+Error: (PowerSync) Error in streamingSync: Received error when connecting to sync stream: {"error":{"code":"PSYNC_S2101","status":401,"description":"signature verification failed","name":"AuthorizationError"}}
+  intruder SQLite employees (intruder)
+    (no rows)
+  intruder SQLite locations (intruder)
+    (no rows)
+  intruder PowerSync buckets held by intruder: []
+  [OK]   PowerSync sent nothing to the forged token (SQLite empty)
+  SDK status: connected=false hasSynced=false error=java.lang.RuntimeException: Received error when connecting to sync stream: {"error":{"code":"PSYNC_S2101","status":401,"description":"signature verification fai
+
+====================================================================================================
+STEP 5b  Unauthorized: device A (acme/1) uploads a punch for carol (an acme/2 employee)
+====================================================================================================
+  A rejected_uploads: EMPLOYEE_NOT_FOUND
+  [OK]   API rejected it: EMPLOYEE_NOT_FOUND (scope comes from A's token, not the request)
+  [OK]   no punch row in PostgreSQL
+  [OK]   A's optimistic local row was reverted by PowerSync
+
+====================================================================================================
+STEP 6  Tenant isolation with the SAME location_id: globex/1 vs acme/1
+====================================================================================================
+  JWT deviceA: header.kid=YPTVwLwvaNpZCIQa sub=dev_2ab7218e76dc6f92 tenant_id=acme location_id=1 aud=clock-poc exp-iat=600s
+  JWT deviceG: header.kid=YPTVwLwvaNpZCIQa sub=dev_387665d293292cd1 tenant_id=globex location_id=1 aud=clock-poc exp-iat=600s
+  SQL> INSERT INTO employees(id, tenant_id, location_id, employee_id, display_name) VALUES (?,?,?,?,?) [globex:1:gail, globex, 1, gail, Gail]
+  [OK]   deviceG received: insert gail (globex/1) (visible in its SQLite 202 ms after commit; polled every 200 ms)
+  [OK]   deviceA did not receive it (unchanged 3 s later)
+  PostgreSQL employees (authoritative, acme + globex)
+    tenant_id | location_id | employee_id | display_name                  
+    ----------+-------------+-------------+-------------------------------
+    acme      | 1           | alice       | Alice (edited while A offline)
+    acme      | 1           | ivy         | Ivy                           
+    acme      | 2           | bob         | Bob                           
+    acme      | 2           | carol       | Carol                         
+    acme      | 2           | dave        | Dave                          
+    acme      | 2           | hank        | Hank                          
+    globex    | 1           | erin        | Erin                          
+    globex    | 1           | frank       | Frank                         
+    globex    | 1           | gail        | Gail                          
+  A SQLite employees (deviceA)
+    tenant_id | location_id | employee_id | display_name                  
+    ----------+-------------+-------------+-------------------------------
+    acme      | 1           | alice       | Alice (edited while A offline)
+    acme      | 1           | ivy         | Ivy                           
+  A SQLite locations (deviceA)
+    tenant_id | location_id | name                   
+    ----------+-------------+------------------------
+    acme      | 1           | Acme Downtown (renamed)
+  A PowerSync buckets held by deviceA: [1#employees|0["acme","1"], 1#location|0["acme","1"]]
+  G SQLite employees (deviceG)
+    tenant_id | location_id | employee_id | display_name
+    ----------+-------------+-------------+-------------
+    globex    | 1           | erin        | Erin        
+    globex    | 1           | frank       | Frank       
+    globex    | 1           | gail        | Gail        
+  G SQLite locations (deviceG)
+    tenant_id | location_id | name       
+    ----------+-------------+------------
+    globex    | 1           | Globex Main
+  G PowerSync buckets held by deviceG: [1#employees|0["globex","1"], 1#location|0["globex","1"]]
+  [OK]   G (globex, location 1) holds no acme rows
+  [OK]   A (acme, location 1) holds no globex rows
+
+====================================================================================================
+STEP 7  Safe location switch: device A moves from acme/1 to acme/2
+====================================================================================================
+  A before switch SQLite employees (deviceA)
+    tenant_id | location_id | employee_id | display_name                  
+    ----------+-------------+-------------+-------------------------------
+    acme      | 1           | alice       | Alice (edited while A offline)
+    acme      | 1           | ivy         | Ivy                           
+  A before switch SQLite locations (deviceA)
+    tenant_id | location_id | name                   
+    ----------+-------------+------------------------
+    acme      | 1           | Acme Downtown (renamed)
+  A before switch PowerSync buckets held by deviceA: [1#employees|0["acme","1"], 1#location|0["acme","1"]]
+  [OK]   precondition: A's upload queue is empty (otherwise upload first; never send old-location writes with a new token)
+  after disconnectAndClear(): {employees=0, locations=0, punches=0, actual_clocks=0, forecast_clocks=0, clock_conflicts=0, rejected_uploads=0, device_meta=0} ; ps_crud=0
+  [OK]   local database fully cleared before the new identity connects
+  JWT deviceA: header.kid=YPTVwLwvaNpZCIQa sub=dev_190e2f5e9428352e tenant_id=acme location_id=2 aud=clock-poc exp-iat=600s
+  A after switch SQLite employees (deviceA)
+    tenant_id | location_id | employee_id | display_name
+    ----------+-------------+-------------+-------------
+    acme      | 2           | bob         | Bob         
+    acme      | 2           | carol       | Carol       
+    acme      | 2           | dave        | Dave        
+    acme      | 2           | hank        | Hank        
+  A after switch SQLite locations (deviceA)
+    tenant_id | location_id | name        
+    ----------+-------------+-------------
+    acme      | 2           | Acme Airport
+  A after switch PowerSync buckets held by deviceA: [1#employees|0["acme","2"], 1#location|0["acme","2"]]
+  B SQLite employees (deviceB)
+    tenant_id | location_id | employee_id | display_name
+    ----------+-------------+-------------+-------------
+    acme      | 2           | bob         | Bob         
+    acme      | 2           | carol       | Carol       
+    acme      | 2           | dave        | Dave        
+    acme      | 2           | hank        | Hank        
+  B SQLite locations (deviceB)
+    tenant_id | location_id | name        
+    ----------+-------------+-------------
+    acme      | 2           | Acme Airport
+  B PowerSync buckets held by deviceB: [1#employees|0["acme","2"], 1#location|0["acme","2"]]
+  [OK]   A holds no location 1 employee after the switch
+  [OK]   A holds no location 1 location row after the switch
+  [OK]   A now matches B (acme/2): [bob, carol, dave, hank]
+
+====================================================================================================
+RESULT  all checks passed
+====================================================================================================

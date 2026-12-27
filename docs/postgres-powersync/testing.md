@@ -96,3 +96,26 @@ Added on branch `feat/punch-preservation-and-scope-integrity` and **not executed
 `backend/tests/test_domain.py`, the e2e test `test_quarantined_punch_is_stored_server_side_and_never_streamed`, and
 Kotlin scenarios 13–19 (`reassign-crash` / `reassign-resume` added to `scripts/kotlin.ps1`). Coverage matrix:
 [punch-preservation.md](punch-preservation.md).
+
+## Phase 1.1: tests written, NOT RUN
+
+Nothing in this section has been executed or compiled. Each test names the invariant it protects in its docstring
+or comment.
+
+| Finding | Backend (pytest, real PostgreSQL) | Kotlin | Swift |
+|---|---|---|---|
+| R1 reassignment failure recovery | — | scenario 21 (enrollment failure: ENROLLING kept, reconnect, same request id) | — (logic mirrors Kotlin; not compiled) |
+| R2 protocol downgrade | `test_negotiated_protocol_is_echoed` (6 header variants), `test_downgraded_client_*` | `AcknowledgementTest` (protocol cases); scenario 20 (stub legacy backend: queue kept, INCOMPATIBLE_BACKEND, automatic recovery) | `AcknowledgementTests` (protocol cases, incl. boolean/string) |
+| R3 availability | — | scenario 24 (status ADOPT_SERVER_SCOPE, refused punch, offline adoption, next punch applied) | — |
+| R4 lost enrollment response | `test_enrollment_recovery.py` (8 tests incl. 2 concurrency), `test_enrollment_request_id_recovers_over_http` | scenario 22 | — |
+| R5 legacy capture scope | `test_13a`–`13h` (default, opt-in, pre-migration, move, re-enrollment, stamped, hash replay, migration), `test_scope_decision_never_widens_scope`, e2e `test_legacy_op_is_quarantined_by_the_stack_default` | scenario 15 (updated) | — |
+| R6 employee status concurrency | `test_concurrency.py` (3 tests, independent connections) | — | — |
+| R7 acknowledgement integrity | — | `AcknowledgementTest` (21 cases) | `AcknowledgementTests` (22 cases) |
+| R8 Swift serialization | — | — | `PayloadJSONTests` (6 cases) |
+| R9 reassignment crash consistency | — | scenario 23 (concurrent complete), scenario 25 (two processes: crash after token persistence, idempotent resume), scenario 19 (crash in DRAINING) | — |
+
+Runner changes:
+- `scripts/kotlin.ps1` now also runs `gradle test`, plus the `reassign-crash-enrolling` / `reassign-resume-enrolling`
+  pair.
+- The pre-capture suites (`test_clocks.py`, `test_integrations.py`) run with the explicit `stable_device` opt-in.
+- The e2e helper stamps capture from the token.

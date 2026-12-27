@@ -43,7 +43,7 @@ import kotlin.system.exitProcess
  *   clock-client reassign-crash-enrolling <dir>  phase 1: halt right after the new tokens were persisted
  *   clock-client reassign-resume-enrolling <dir> phase 2: resume() finishes the switch
  *
- * Scenarios 13-19 (Phase 1) and 20-26 (Phase 1.1) are NOT RUN: written, not yet executed.
+ * Scenarios 13-19 (Phase 1) and 20-25 (Phase 1.1) are NOT RUN: written, not yet executed.
  *
  * Prints PASS / FAIL / SKIP / OBSERVED per scenario; exit code 1 if anything FAILED.
  */

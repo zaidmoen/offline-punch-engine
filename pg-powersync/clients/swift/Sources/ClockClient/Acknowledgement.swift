@@ -35,7 +35,7 @@ public enum Acknowledgements {
         guard let results = response["results"] as? [Any] else { throw fail(.malformed, "results missing") }
         guard results.count == sent.count else { throw fail(.countMismatch, "\(results.count) results for \(sent.count) ops") }
         var seen = Set<String>()
-        return try sent.enumerated().map { i, op in
+        return try sent.enumerated().map { (i, op) -> OpAck in
             guard let r = results[i] as? [String: Any] else { throw fail(.malformed, "result \(i) is not an object") }
             let opId = r["op_id"] as? String ?? ""
             guard opId.lowercased() == op.opId.lowercased() else { throw fail(.identityMismatch, "result \(i) op_id '\(opId)' != '\(op.opId)'") }

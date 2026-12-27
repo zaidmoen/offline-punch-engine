@@ -123,6 +123,29 @@ class DeviceScopeStore(private val db: PowerSyncDatabase) {
     }
 }
 
+/**
+ * R12: reassignment transitions are serialized per DATABASE, not per process. Two instances that open the same
+ * file share one lock (same identifier); independent devices (different files) never wait for each other. An entry
+ * exists only while some caller holds or waits for it, so the registry cannot grow without bound. Across processes
+ * the compare-and-set on `device_scope.phase` remains the guard.
+ */
+internal object TransitionLocks {
+    private class Entry(val mutex: Mutex) { var users = 0 }
+    private val entries = HashMap<String, Entry>()
+
+    suspend fun <T> withLock(key: String, block: suspend () -> T): T {
+        val entry = synchronized(entries) { entries.getOrPut(key) { Entry(Mutex()) }.also { it.users++ } }
+        try {
+            return entry.mutex.withLock { block() }
+        } finally {
+            synchronized(entries) { if (--entry.users == 0) entries.remove(key) }
+        }
+    }
+
+    /** Test aid: number of keys currently held or awaited. */
+    fun activeKeys(): Int = synchronized(entries) { entries.size }
+}
+
 /** Snapshot used to decide whether clearing is safe. */
 data class ReassignmentCheck(
     val state: String?, val phase: String?, val pendingUploads: Long, val unpreservedRejections: Long, val unexportedUnpreserved: Long,
@@ -145,7 +168,8 @@ data class ReassignmentCheck(
  * (ENROLLING keeps its request id, so a retry recovers a lost enrollment response) and reconnects the SDK with the
  * identity currently stored: the old one before new tokens exist, the new one afterwards. The device is never left
  * disconnected by a failed transition.
- * Concurrency (R9): transitions run under a process-wide mutex and advance the phase with compare-and-set on the
+ * Concurrency (R9, R12): transitions run under a lock scoped to the database file ([TransitionLocks], keyed by
+ * PowerSyncDatabase.identifier = directory + file name) and advance the phase with compare-and-set on the
  * persisted row, so concurrent complete()/resume() calls (or two instances) cannot both perform a step.
  *
  * Same tenant: `disconnectAndClear(clearLocal = false)`; local-only tables (rejected records, device_meta) are kept.
@@ -168,7 +192,7 @@ class DeviceReassignment(
     }
 
     suspend fun begin(): ReassignmentCheck {
-        transitions.withLock {
+        TransitionLocks.withLock(db.identifier) {
             db.writeTransaction { tx ->
                 val state = tx.getOptional("SELECT state FROM device_scope WHERE id = 'current'") { Box(it.getString(0)) }?.v
                     ?: throw ReassignmentBlocked("NOT_ENROLLED")
@@ -191,7 +215,7 @@ class DeviceReassignment(
      * @param reconnect (re)connects the SDK with the connector; called after success AND after any failure.
      */
     suspend fun complete(obtainNewTokens: suspend (enrollmentRequestId: String) -> Tokens, reconnect: suspend () -> Unit) {
-        transitions.withLock {
+        TransitionLocks.withLock(db.identifier) {
             val start = scopes.current() ?: throw ReassignmentBlocked("NOT_ENROLLED")
             if (start.state != ScopeState.SWITCHING) throw ReassignmentBlocked("NOT_STARTED")
             try {
@@ -234,7 +258,7 @@ class DeviceReassignment(
     }
 
     /** After a restart (or any time): finish what needs no user input, report the state, and always reconnect. */
-    suspend fun resume(reconnect: suspend () -> Unit): String? = transitions.withLock {
+    suspend fun resume(reconnect: suspend () -> Unit): String? = TransitionLocks.withLock(db.identifier) {
         try {
             val s = scopes.current()
             when {
@@ -255,7 +279,7 @@ class DeviceReassignment(
     }
 
     suspend fun abort() {
-        transitions.withLock {
+        TransitionLocks.withLock(db.identifier) {
             val tokenScope = auth.currentTokens()?.scope
             db.writeTransaction { tx ->
                 val row = tx.getOptional("SELECT tenant_id, location_id, device_id, state, phase FROM device_scope WHERE id = 'current'") {
@@ -352,7 +376,5 @@ class DeviceReassignment(
 
     private companion object {
         const val UNPRESERVED_COUNT = "SELECT count(*) FROM rejected_uploads WHERE coalesce(server_preserved, 0) = 0"
-        /** Process-wide: every DeviceReassignment instance over any database serializes its transitions. */
-        val transitions = Mutex()
     }
 }

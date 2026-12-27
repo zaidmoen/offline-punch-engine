@@ -5,9 +5,9 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 
 import pytest
-from botocore.exceptions import ClientError
+from botocore.exceptions import ClientError, ReadTimeoutError
 
-from punchclock.store import Unauthorized
+from punchclock.store import MAX_WRITE_ATTEMPTS, Unauthorized
 from conftest import needs_dynamo, punch_op
 
 pytestmark = needs_dynamo
@@ -190,3 +190,164 @@ def test_clock_skew_flags_are_persisted(store, enroll, clock):
     change = store.pull(ident, 0)["changes"][1]
     assert change["effective_time"] == r[1]["server_time"]  # clamped; raw device_time retained
     assert change["device_time"].startswith(str((clock.now + timedelta(days=2)).year))
+
+
+def _cancel_at(index, code):
+    reasons = [{"Code": "None"} for _ in range(8)]
+    reasons[index] = {"Code": code}
+    return ClientError({
+        "Error": {"Code": "TransactionCanceledException", "Message": "injected cancellation"},
+        "CancellationReasons": reasons,
+    }, "TransactWriteItems")
+
+
+@pytest.mark.parametrize("index,code", [
+    (0, "TransactionConflict"),  # idempotency ledger: not proof of an existing op
+    (1, "ThrottlingError"),       # punch guard: not proof of a reused punch ID
+    (5, "ProvisionedThroughputExceeded"),
+    (0, "ConditionalCheckFailed"),  # absent ledger: recover conservatively
+    (1, "ConditionalCheckFailed"),  # absent guard: recover conservatively
+])
+def test_indexed_cancellation_does_not_falsely_reject_punch(store, enroll, index, code):
+    _, _, ident = enroll()
+    op = punch_op(1)
+    calls = 0
+
+    def fail_once(items):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise _cancel_at(index, code)
+
+    store.before_transact = fail_once
+    result = store.push(ident, [op])[0]
+    assert result["status"] == "APPLIED"
+    assert calls == 2
+    assert [c["punch_id"] for c in store.pull(ident, 0)["changes"]] == [op["payload"]["punch_id"]]
+    assert store.push(ident, [op])[0]["status"] == "DUPLICATE"
+
+
+def test_transient_cancellation_exhaustion_keeps_exact_fifo_batch(store, enroll, monkeypatch):
+    _, _, ident = enroll()
+    ops = [punch_op(1), punch_op(2)]
+    calls = 0
+    monkeypatch.setattr("punchclock.store.time.sleep", lambda _: None)
+
+    def throttle(items):
+        nonlocal calls
+        calls += 1
+        raise _cancel_at(1, "ThrottlingError")
+
+    store.before_transact = throttle
+    assert statuses(store.push(ident, ops)) == ["RETRY", "NOT_ATTEMPTED"]
+    assert calls == MAX_WRITE_ATTEMPTS
+    assert store.get(f"OP#{ident.tenant_id}#{ops[0]['op_id']}", "OP") is None
+    assert store.pull(ident, 0)["changes"] == []
+
+    store.before_transact = None
+    assert statuses(store.push(ident, ops)) == ["APPLIED", "APPLIED"]
+    assert [c["punch_id"] for c in store.pull(ident, 0)["changes"]] == [
+        op["payload"]["punch_id"] for op in ops
+    ]
+
+
+def test_dynamodb_response_timeout_after_commit_recovers_original_result(store, enroll):
+    _, _, ident = enroll()
+    op = punch_op(1)
+    calls = 0
+
+    def commit_then_lose_response(items):
+        nonlocal calls
+        calls += 1
+        store.db.transact_write_items(TransactItems=items)
+        raise ReadTimeoutError(endpoint_url="http://dynamodb-local")
+
+    store.before_transact = commit_then_lose_response
+    result = store.push(ident, [op])[0]
+    assert result["status"] == "DUPLICATE"
+    assert result["rev"] == 1 and result["punch_id"] == op["payload"]["punch_id"]
+    assert calls == 1
+    assert len(store.pull(ident, 0)["changes"]) == 1
+    assert store.device(ident.tenant_id, ident.device_id)["last_seq"] == 1
+
+
+def test_employee_reassignment_between_authorize_and_commit_blocks_write(store, enroll):
+    _, _, ident = enroll()
+    op = punch_op(1)
+
+    def reassign(items):
+        store.before_transact = None
+        store.upsert_employee(ident.tenant_id, "e100", ["loc-a2"])
+
+    store.before_transact = reassign
+    result = store.push(ident, [op])[0]
+    assert result["status"] == "REJECTED" and result["code"] == "EMPLOYEE_NOT_AT_LOCATION"
+    assert store.pull(ident, 0)["changes"] == []
+    assert store.device(ident.tenant_id, ident.device_id)["last_seq"] == 0
+
+
+def test_session_revocation_between_authorize_and_commit_blocks_write(store, enroll, auth):
+    _, _, ident = enroll()
+    op = punch_op(1)
+
+    def revoke(items):
+        store.before_transact = None
+        auth.revoke_session(ident.session_id)
+
+    store.before_transact = revoke
+    with pytest.raises(Unauthorized, match="session_revoked"):
+        store.push(ident, [op])
+    assert store.pull(ident, 0)["changes"] == []
+    assert store.get(f"OP#{ident.tenant_id}#{op['op_id']}", "OP") is None
+
+
+def test_device_reassignment_between_authorize_and_commit_blocks_write(store, enroll):
+    _, _, ident = enroll()
+    op = punch_op(1)
+
+    def reassign(items):
+        store.before_transact = None
+        device = store.device(ident.tenant_id, ident.device_id)
+        store.put({**device, "location_id": "loc-a2"})
+
+    store.before_transact = reassign
+    with pytest.raises(Unauthorized, match="device_revoked"):
+        store.push(ident, [op])
+    assert store.pull(ident, 0)["changes"] == []
+    assert store.get(f"OP#{ident.tenant_id}#{op['op_id']}", "OP") is None
+
+
+def test_validation_cancellation_is_not_disguised_as_business_rejection(store, enroll):
+    _, _, ident = enroll()
+    op = punch_op(1)
+
+    def invalid(items):
+        raise _cancel_at(1, "ValidationError")
+
+    store.before_transact = invalid
+    with pytest.raises(ClientError):
+        store.push(ident, [op])
+    assert store.get(f"OP#{ident.tenant_id}#{op['op_id']}", "OP") is None
+    assert store.pull(ident, 0)["changes"] == []
+
+
+@pytest.mark.parametrize("error", [
+    ClientError({"Error": {"Code": "ProvisionedThroughputExceededException",
+                           "Message": "injected capacity fault"}}, "TransactWriteItems"),
+    ReadTimeoutError(endpoint_url="http://dynamodb-local"),
+])
+def test_retryable_write_failure_before_commit_keeps_operation(store, enroll, error):
+    _, _, ident = enroll()
+    op = punch_op(1)
+    calls = 0
+
+    def fail_once(items):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise error
+
+    store.before_transact = fail_once
+    result = store.push(ident, [op])[0]
+    assert result["status"] == "APPLIED" and calls == 2
+    assert len(store.pull(ident, 0)["changes"]) == 1

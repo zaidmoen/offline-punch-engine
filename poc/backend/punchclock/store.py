@@ -13,8 +13,9 @@ Single-table layout (pk / sk):
   PUNCH#t#punch_id  PUNCH          punch-id uniqueness guard
 
 Every accepted punch is one TransactWriteItems call writing op, guard, counter, journal,
-employee state and device sequence together, so a business effect is either fully present
-or absent. The journal is append-only: no code path updates or deletes a REV# item.
+employee state and device sequence together, with employee/session authorization checks,
+so a business effect is either fully present or absent. The journal is append-only:
+no code path updates or deletes a REV# item.
 """
 from __future__ import annotations
 
@@ -28,7 +29,8 @@ from typing import Any, Callable
 import boto3
 from boto3.dynamodb.types import TypeDeserializer, TypeSerializer
 from botocore.config import Config
-from botocore.exceptions import ClientError
+from botocore.exceptions import (ClientError, ConnectionClosedError, ConnectTimeoutError,
+                                 EndpointConnectionError, ReadTimeoutError)
 from pydantic import ValidationError
 
 from .config import Settings
@@ -36,6 +38,19 @@ from .domain import (EmployeeState, Identity, PushOp, decide, iso, op_hash)
 
 _ser, _de = TypeSerializer(), TypeDeserializer()
 REV_WIDTH = 12
+MAX_WRITE_ATTEMPTS = 8
+# A cancellation is not evidence of a failed business condition. Only durable
+# authoritative state can justify a permanent rejection.
+RETRYABLE_DYNAMO_ERRORS = frozenset({
+    "TransactionConflictException", "TransactionInProgressException",
+    "ProvisionedThroughputExceededException", "ThrottlingException",
+    "RequestLimitExceeded", "InternalServerError", "ServiceUnavailable",
+})
+TRANSIENT_CANCELLATIONS = frozenset({
+    "None", "", "TransactionConflict", "ProvisionedThroughputExceeded", "ThrottlingError",
+})
+AMBIGUOUS_TRANSPORT_ERRORS = (ConnectionClosedError, ConnectTimeoutError, EndpointConnectionError, ReadTimeoutError)
+WRITE_FAILURES = (ClientError,) + AMBIGUOUS_TRANSPORT_ERRORS
 
 
 class Unauthorized(Exception):
@@ -75,7 +90,7 @@ def feed_pk(tenant: str, location: str) -> str:
 def cancellation_codes(exc: ClientError) -> list[str]:
     reasons = exc.response.get("CancellationReasons")
     if reasons:
-        return [r.get("Code", "None") for r in reasons]
+        return [r.get("Code") or "None" for r in reasons]
     match = re.search(r"\[(.*)\]", exc.response.get("Error", {}).get("Message", ""))
     return [c.strip() for c in match.group(1).split(",")] if match else []
 
@@ -168,7 +183,7 @@ class Store:
 
         p = op.payload
         tenant, location = ident.tenant_id, ident.location_id
-        for attempt in range(8):
+        for attempt in range(MAX_WRITE_ATTEMPTS):
             now = self.clock()
             meta = self.get(feed_pk(tenant, location), "#META")
             rev = (meta["rev"] if meta else 0) + 1
@@ -207,34 +222,98 @@ class Store:
                 {"Update": {"TableName": self.s.table,
                             "Key": enc({"pk": f"TENANT#{tenant}", "sk": f"DEVICE#{ident.device_id}"}),
                             "UpdateExpression": "SET last_seq = :seq",
-                            "ConditionExpression": "#st = :active AND last_seq < :seq",
+                            "ConditionExpression": (
+                                "#st = :active AND last_seq < :seq AND location_id = :location "
+                                "AND org_id = :org AND device_kind = :kind"
+                                + (" AND employee_id = :employee" if ident.device_kind == "personal" else "")
+                            ),
                             "ExpressionAttributeNames": {"#st": "status"},
-                            "ExpressionAttributeValues": enc({":seq": op.seq, ":active": "active"})}},
+                            "ExpressionAttributeValues": enc({
+                                ":seq": op.seq, ":active": "active", ":location": location,
+                                ":org": ident.org_id, ":kind": ident.device_kind,
+                                **({":employee": ident.employee_id} if ident.device_kind == "personal" else {}),
+                            })}},
+                # Authorization must still hold when the punch commits, not just when
+                # the request first passes the API's authorization checks.
+                {"ConditionCheck": {"TableName": self.s.table,
+                                    "Key": enc({"pk": f"TENANT#{tenant}", "sk": f"EMP#{p.employee_id}"}),
+                                    "ConditionExpression": "#st = :active AND contains(#locs, :location)",
+                                    "ExpressionAttributeNames": {"#st": "status", "#locs": "locations"},
+                                    "ExpressionAttributeValues": enc({":active": "active", ":location": location})}},
+                {"ConditionCheck": {"TableName": self.s.table,
+                                    "Key": enc({"pk": f"SESSION#{ident.session_id}", "sk": "SESSION"}),
+                                    "ConditionExpression": "revoked = :no AND tenant_id = :tenant AND device_id = :device",
+                                    "ExpressionAttributeValues": enc({
+                                        ":no": False, ":tenant": tenant, ":device": ident.device_id,
+                                    })}},
             ]
             try:
                 if self.before_transact:
                     self.before_transact(items)
                 self.db.transact_write_items(TransactItems=items)
                 return result
-            except ClientError as exc:
-                code = exc.response["Error"]["Code"]
-                if code not in ("TransactionCanceledException", "TransactionConflictException"):
-                    raise
-                codes = cancellation_codes(exc) if code == "TransactionCanceledException" else []
-                failed = {i for i, c in enumerate(codes) if c not in ("None", "")}
-                if 0 in failed:  # someone (a retry of this op) won the race
-                    return self._replay(self.get(op_pk, "OP"), ident, digest)
-                if 1 in failed:
-                    return self._reject(ident, op, digest, "PUNCH_ID_REUSED")
-                if 5 in failed:
-                    dev = self.device(tenant, ident.device_id)
-                    if not dev or dev.get("status") != "active":
-                        raise Unauthorized("device_revoked") from exc
-                    if int(dev.get("last_seq", 0)) >= op.seq:
-                        return self._reject(ident, op, digest, "SEQ_REGRESSION")
-                # 2/4 or TransactionConflict: another writer moved the counter or employee state.
-                time.sleep(random.uniform(0, 0.01 * 2 ** attempt))
+            except WRITE_FAILURES as exc:
+                # A timeout can occur AFTER DynamoDB commits. An indexed cancellation
+                # reason can also be transient, even on the idempotency/punch guard.
+                # Never infer a duplicate or permanent rejection from its index alone.
+                check_conditions = False
+                if isinstance(exc, ClientError):
+                    code = exc.response["Error"]["Code"]
+                    if code == "TransactionCanceledException":
+                        codes = cancellation_codes(exc)
+                        if any(c not in TRANSIENT_CANCELLATIONS and c != "ConditionalCheckFailed" for c in codes):
+                            raise  # malformed transaction / non-retryable infrastructure fault
+                        check_conditions = not codes or "ConditionalCheckFailed" in codes
+                    elif code not in RETRYABLE_DYNAMO_ERRORS:
+                        raise
+                try:
+                    existing = self.get(op_pk, "OP")
+                    if existing:
+                        return self._replay(existing, ident, digest)
+                    if check_conditions:
+                        recovered = self._resolve_conditions(ident, op, digest)
+                        if recovered is not None:
+                            return recovered
+                except ClientError as recovery_error:
+                    if recovery_error.response["Error"]["Code"] not in RETRYABLE_DYNAMO_ERRORS:
+                        raise
+                    # Recovery read is unavailable; the outcome is still uncertain.
+                except AMBIGUOUS_TRANSPORT_ERRORS:
+                    pass
+                if attempt + 1 < MAX_WRITE_ATTEMPTS:
+                    time.sleep(random.uniform(0, min(1.0, 0.01 * 2 ** attempt)))
+        # Never persist RETRY in the idempotency ledger. The client retains its
+        # FIFO head and can safely resend the exact same operation.
         return {"op_id": str(op.op_id), "status": "RETRY", "code": "CONTENTION"}
+
+    def _resolve_conditions(self, ident: Identity, op: PushOp, digest: str) -> dict | None:
+        """Resolve a conditional cancellation using strongly consistent reads.
+
+        If another writer merely changed a counter or state version, retry with
+        a fresh snapshot. Durable business conflicts are confirmed before they
+        become permanent outbox rejections.
+        """
+        tenant = ident.tenant_id
+        dev = self.device(tenant, ident.device_id)
+        if (not dev or dev.get("status") != "active" or dev.get("location_id") != ident.location_id
+                or dev.get("org_id") != ident.org_id or dev.get("device_kind") != ident.device_kind
+                or (ident.device_kind == "personal" and dev.get("employee_id") != ident.employee_id)):
+            raise Unauthorized("device_revoked")
+        session = self.get(f"SESSION#{ident.session_id}", "SESSION")
+        if (not session or session.get("revoked") is not False
+                or session.get("tenant_id") != tenant or session.get("device_id") != ident.device_id):
+            raise Unauthorized("session_revoked")
+        guard = self.get(f"PUNCH#{tenant}#{op.payload.punch_id}", "PUNCH")
+        if guard:
+            if guard.get("op_id") == str(op.op_id):
+                # It may have committed between the two recovery reads.
+                existing = self.get(f"OP#{tenant}#{op.op_id}", "OP")
+                return self._replay(existing, ident, digest) if existing else None
+            return self._reject(ident, op, digest, "PUNCH_ID_REUSED")
+        if int(dev.get("last_seq", 0)) >= op.seq:
+            return self._reject(ident, op, digest, "SEQ_REGRESSION")
+        reason = self._authorize(ident, op)
+        return self._reject(ident, op, digest, reason) if reason else None
 
     def _authorize(self, ident: Identity, op: PushOp) -> str | None:
         emp = self.get(f"TENANT#{ident.tenant_id}", f"EMP#{op.payload.employee_id}")
@@ -256,7 +335,10 @@ class Store:
         except ClientError as exc:
             if exc.response["Error"]["Code"] != "ConditionalCheckFailedException":
                 raise
-            return self._replay(self.get(f"OP#{ident.tenant_id}#{op.op_id}", "OP"), ident, digest)
+            existing = self.get(f"OP#{ident.tenant_id}#{op.op_id}", "OP")
+            if existing is None:
+                return {"op_id": str(op.op_id), "status": "RETRY", "code": "CONTENTION"}
+            return self._replay(existing, ident, digest)
         return result
 
     @staticmethod

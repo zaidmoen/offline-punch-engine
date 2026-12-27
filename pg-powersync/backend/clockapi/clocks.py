@@ -91,8 +91,8 @@ class ClockService:
         op_id, p = str(op.op_id), op.payload
         # Authoritative device record, read-locked for the transaction: a concurrent reassignment (UPDATE devices)
         # waits for this op, and this op never applies under a scope the record no longer grants.
-        dev = conn.execute("SELECT tenant_id, location_id, status, created_at, scope_changed_at FROM devices "
-                           "WHERE id=%s FOR SHARE", (ident.device_id,)).fetchone()
+        dev = conn.execute("SELECT tenant_id, location_id, status, created_at, scope_changed_at, scope_history_complete "
+                           "FROM devices WHERE id=%s FOR SHARE", (ident.device_id,)).fetchone()
         if (not dev or dev["status"] != "active" or dev["tenant_id"] != ident.tenant_id
                 or dev["location_id"] != ident.location_id):
             # The token was valid at verify() but the record changed since. Write nothing; the next request gets
@@ -115,7 +115,7 @@ class ClockService:
         # C2: capture scope (client data) can only keep an op from being applied, never widen the token's scope.
         scope = scope_decision(op.capture, ident.tenant_id, ident.location_id, dev["created_at"],
                                dev["scope_changed_at"], p.device_time, self.s.legacy_capture_policy,
-                               self.s.max_skew_seconds)
+                               self.s.max_skew_seconds, dev["scope_history_complete"])
         if scope == CAPTURE_SCOPE_FOREIGN:  # nothing of the other tenant is stored or looked up
             return finish({"op_id": op_id, "status": "REJECTED", "code": CAPTURE_SCOPE_FOREIGN, "stored_for_review": False})
         if scope:  # SCOPE_MISMATCH / CAPTURE_SCOPE_UNKNOWN: preserved, no employee lookup, no attendance effect

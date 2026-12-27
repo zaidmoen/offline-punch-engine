@@ -100,7 +100,7 @@ LEGACY_POLICIES = ("stable_device", "quarantine")
 
 def scope_decision(capture: CaptureContext | None, auth_tenant: str, auth_location: str,
                    device_created_at: datetime, device_scope_changed_at: datetime | None, device_time: datetime,
-                   legacy_policy: str, max_skew_s: int) -> str | None:
+                   legacy_policy: str, max_skew_s: int, device_scope_history_complete: bool = False) -> str | None:
     """None => the op may be applied in the authenticated scope; otherwise the reason it must not be.
 
     Client-supplied values can only ever move an op AWAY from being applied, never grant scope:
@@ -111,8 +111,9 @@ def scope_decision(capture: CaptureContext | None, auth_tenant: str, auth_locati
         if capture.location_id != auth_location:
             return SCOPE_MISMATCH
         return None
-    # Legacy op: never infer its historical location from a token issued after a reassignment.
-    if legacy_policy == "quarantine" or device_scope_changed_at is not None:
+    # Legacy op: never infer its historical location from a token issued after a reassignment. A NULL
+    # scope_changed_at proves nothing for a device created before scope tracking existed (history incomplete).
+    if legacy_policy != "stable_device" or not device_scope_history_complete or device_scope_changed_at is not None:
         return CAPTURE_SCOPE_UNKNOWN
     # The device identity has had exactly one scope. An op that claims to predate the identity was most likely
     # queued under a previous enrollment (re-enrollment without clearing): restrictive check only.

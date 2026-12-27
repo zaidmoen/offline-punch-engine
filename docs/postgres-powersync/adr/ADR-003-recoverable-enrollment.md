@@ -1,6 +1,7 @@
 # ADR-003: Recoverable enrollment without reusable codes
 
-**Status:** Accepted for Phase 1.1 (finding R4). Implemented, NOT run.
+**Status:** Accepted for Phase 1.1 (finding R4); eligibility revised in Phase 1.2 (R11) and extended to initial
+enrollment (R13). Implemented, NOT run.
 Code: [auth.py](../../../pg-powersync/backend/clockapi/auth.py) `enroll` / `_recover_enrollment`. Schema:
 `enrollment_codes.request_id`.
 
@@ -25,10 +26,44 @@ During a reassignment, the device also sat in ENROLLING.
 - Recovery is allowed only when all of these hold:
   - within `ENROLL_REPLAY_SECONDS` (default 600) of the consumption;
   - the session has never been refreshed (`previous_hash IS NULL`);
+  - **(Phase 1.2) the session has never been used** (`first_used_at IS NULL`);
   - the session is not revoked;
   - the device is active.
 - Everything else still returns `enrollment_invalid`: no id, another id, an expired window, a used session, or a
   revoked device.
+
+## Eligibility model (Phase 1.2, R11)
+
+`previous_hash IS NULL` proves only "never refreshed". A device that received its tokens and uploads with the access
+token, but has not refreshed yet (access TTL and the replay window are both 600 s by default), would otherwise have
+its refresh secret replaced by a retry, and be locked out at its next refresh.
+
+| State | How it is observed | Effect on recovery |
+|---|---|---|
+| Enrollment committed | `enrollment_codes.used_at`, `device_id`, `request_id` | precondition |
+| Enrollment completed on the device | not directly observable: only through use | — |
+| Access token used | first verified API request sets `device_sessions.first_used_at` (one conditional UPDATE per session lifetime) | refused |
+| Refresh token rotated | `refresh()` sets `first_used_at` (if unset) and `previous_hash` | refused |
+| Device or session revoked | `devices.status`, `device_sessions.revoked` | refused |
+| Concurrent recoveries | code row `FOR UPDATE`, then session row `FOR UPDATE OF s` | serialized; last committed secret wins |
+
+**Known gap.** Use that only reaches PowerSync is invisible to the API, because PowerSync validates the JWT itself.
+A device that downloads but never uploads or refreshes within the window could still be recovered underneath. Only
+the holder of both the code and the request id can trigger that, and normally only the enrolling device has both.
+
+A request racing the recovery is decided by row order. If `verify()` commits `first_used_at` first, recovery is
+refused. If the recovery commits first, the device holding the old secret is by definition the one that lost its
+response.
+
+## Initial enrollment (Phase 1.2, R13)
+
+`AuthClient` takes an optional `EnrollmentJournal` (Kotlin `FileEnrollmentJournal`, Swift `FileEnrollmentJournal`).
+`enroll()` reuses the journaled request id, or journals a new one **before** sending. It clears the id only after the
+tokens are stored. A lost response, a timeout, an app kill or a reboot therefore recovers the same identity.
+
+The journal stores **only** the request id, never the enrollment code: the user re-enters the code. Reassignment
+passes its own id persisted in `device_scope`. Without a journal the id is random per call, which matches the earlier
+behaviour and is documented. Scenario: Kotlin 28.
 - Clients without the field behave exactly as before.
 
 ## Security properties

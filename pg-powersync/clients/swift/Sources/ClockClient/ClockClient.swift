@@ -60,6 +60,7 @@ public enum ClockError: Error {
     case http(Int, String?), deviceUnauthorized(String?), retryLater(String)
     case punchRefused(String)                       // no ACTIVE scope: not enrolled, switching, or scope changed
     case reassignmentBlocked(String, Int64)         // nothing was cleared
+    case serialization(String)                      // a payload could not be preserved faithfully: batch kept
 }
 
 public protocol TokenStore: Sendable {   // production iOS: Keychain (see poc/ios/PunchSync PlatformAdapters.swift)
@@ -153,7 +154,10 @@ public final class ClockConnector: PowerSyncBackendConnector {
         var uploadable: [CrudEntry] = []
         for entry in batch.crud {
             if entry.table == "punches" && entry.op == .put { uploadable.append(entry) }
-            else { try await record(database, entry, opId: nil, code: "UNSUPPORTED_LOCAL_MUTATION", payload: entry.table, preserved: false, reviewId: nil) }
+            else {
+                let payload = try PayloadJSON.encode(["table": entry.table, "id": entry.id, "op": "\(entry.op)"])
+                try await record(database, entry, opId: nil, code: "UNSUPPORTED_LOCAL_MUTATION", payload: payload, preserved: false, reviewId: nil)
+            }
         }
         if !uploadable.isEmpty {
             let ops: [[String: Any]] = try uploadable.map { e in
@@ -180,9 +184,9 @@ public final class ClockConnector: PowerSyncBackendConnector {
                 case "ACCEPTED", "DUPLICATE": continue
                 case "QUARANTINED":
                     try await record(database, uploadable[i], opId: sent, code: r["code"] as? String ?? "QUARANTINED",
-                                     payload: "\(ops[i])", preserved: true, reviewId: r["review_id"] as? String)
+                                     payload: try PayloadJSON.encode(ops[i]), preserved: true, reviewId: r["review_id"] as? String)
                 case "REJECTED":
-                    try await record(database, uploadable[i], opId: sent, code: r["code"] as? String ?? "REJECTED", payload: "\(ops[i])",
+                    try await record(database, uploadable[i], opId: sent, code: r["code"] as? String ?? "REJECTED", payload: try PayloadJSON.encode(ops[i]),
                                      preserved: (r["stored_for_review"] as? Bool) ?? false, reviewId: r["review_id"] as? String)
                 default:
                     throw ClockError.retryLater(r["status"] as? String ?? "?")   // RETRY / NOT_ATTEMPTED / unknown: keep batch

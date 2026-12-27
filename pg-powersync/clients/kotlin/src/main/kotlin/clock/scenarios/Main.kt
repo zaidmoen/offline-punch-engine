@@ -10,6 +10,7 @@ import clock.client.RequiredAction
 import clock.client.SwitchPhase
 import clock.client.UploadHealthStore
 import clock.client.UploadState
+import clock.client.FileEnrollmentJournal
 import clock.client.FileTokenStore
 import clock.client.PunchRefused
 import clock.client.ReassignmentBlocked
@@ -63,7 +64,8 @@ class Device(val name: String, val tenant: String, val location: String, dir: Fi
     val apiProxy = FaultProxy.to(apiUrl)
     val psProxy = FaultProxy.to(POWERSYNC)
     val api = BackendApi(apiProxy.url)
-    val auth = AuthClient(api, FileTokenStore(File(dir, "$name-tokens.json")))
+    // R13: the enrollment request id survives a lost response / restart (the code itself is never stored).
+    val auth = AuthClient(api, FileTokenStore(File(dir, "$name-tokens.json")), FileEnrollmentJournal(File(dir, "$name-enrollment.json")))
     val db = PowerSyncDatabase(factory = DatabaseDriverFactory(), schema = clockSchema, dbFilename = "$name.db", dbDirectory = dir.absolutePath)
     val scopes = DeviceScopeStore(db)
     val connector = ClockConnector(psProxy.url, api, auth, scopes)

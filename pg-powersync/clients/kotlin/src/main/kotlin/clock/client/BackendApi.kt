@@ -96,11 +96,42 @@ class FileTokenStore(private val file: File) : TokenStore {
     }
 }
 
+/**
+ * R13: durable identity of the enrollment attempt in progress. Holds ONLY the client-generated request id, never the
+ * enrollment code (a secret the user re-enters on retry). The id alone grants nothing: the server recovers an
+ * enrollment only for the same code AND id, within its window, while the session is unused (ADR-003).
+ * Production Android/iOS: app-private storage (or the Keystore/Keychain-backed store next to the tokens).
+ */
+interface EnrollmentJournal {
+    fun pendingRequestId(): String?
+    fun begin(requestId: String)
+    fun clear()
+}
+
+/** JVM/demo journal: one small file, replaced atomically so a crash never leaves a half-written id. */
+class FileEnrollmentJournal(private val file: File) : EnrollmentJournal {
+    override fun pendingRequestId(): String? =
+        if (!file.exists()) null else runCatching { JSONObject(file.readText()).optString("request_id").ifEmpty { null } }.getOrNull()
+
+    override fun begin(requestId: String) {
+        val tmp = File(file.parentFile, file.name + ".tmp")
+        tmp.writeText(JSONObject().put("request_id", requestId).toString())
+        if (!tmp.renameTo(file)) { file.delete(); check(tmp.renameTo(file)) { "cannot persist enrollment journal" } }
+    }
+
+    override fun clear() { file.delete() }
+}
+
 /** Device revoked or session invalid: retrying cannot help; the app must re-enroll (sign in again). */
 class DeviceUnauthorized(val code: String?) : IOException("device unauthorized: $code")
 
 /** Proactive refresh shortly before expiry, forced refresh after a 401; one refresh at a time. */
-class AuthClient(private val api: BackendApi, private val store: TokenStore, private val now: () -> Long = { System.currentTimeMillis() / 1000 }) {
+class AuthClient(
+    private val api: BackendApi,
+    private val store: TokenStore,
+    private val journal: EnrollmentJournal? = null,
+    private val now: () -> Long = { System.currentTimeMillis() / 1000 },
+) {
     @Volatile var refreshCount = 0
         private set
     private val lock = Any()
@@ -108,13 +139,21 @@ class AuthClient(private val api: BackendApi, private val store: TokenStore, pri
     /**
      * Enrolls a NEW device identity and stores its tokens. Use [DeviceReassignment] when the device already holds data.
      *
-     * Retry-safe (R4): pass the SAME [requestId] when retrying an attempt whose outcome is unknown (timeout, lost
-     * response, crash). The server then returns the identity that attempt created instead of refusing the spent
-     * code. Persist the id before the first attempt (DeviceReassignment does this in `device_scope`). One enrollment
-     * at a time: concurrent calls are serialized by the same lock as refresh.
+     * Retry-safe (R4, R13): every attempt carries an enrollment request id that survives a lost response, a timeout,
+     * an app kill or a reboot:
+     *  - [requestId] given (DeviceReassignment passes the id it persisted in `device_scope`): used as is;
+     *  - otherwise the [journal]'s pending id is reused, or a new one is journaled BEFORE the request is sent and
+     *    cleared only after the tokens are stored.
+     * Without a journal the id is random per call and a lost initial response is not recoverable (documented).
+     * One enrollment at a time: serialized by the same lock as refresh.
      */
-    fun enroll(code: String, label: String, requestId: String = java.util.UUID.randomUUID().toString()): Tokens =
-        synchronized(lock) { api.enroll(code, label, requestId).also { store.save(it) } }
+    fun enroll(code: String, label: String, requestId: String? = null): Tokens = synchronized(lock) {
+        val rid = requestId ?: journal?.pendingRequestId() ?: java.util.UUID.randomUUID().toString().also { journal?.begin(it) }
+        val tokens = api.enroll(code, label, rid)
+        store.save(tokens)
+        if (requestId == null) journal?.clear()
+        tokens
+    }
 
     fun isEnrolled() = store.load() != null
 

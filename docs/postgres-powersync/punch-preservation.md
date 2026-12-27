@@ -23,7 +23,7 @@ Branch `feat/punch-preservation-and-scope-integrity`, based on `9358204`.
 | D4 | Ops carry an optional `capture: {tenant_id, location_id, device_id}`, stamped in the punch's own SQLite transaction | The scope at record time must be immutable and travel with the op. It is data only: the server authorizes from the JWT and the `devices` row, and capture can only keep an op from being applied (`domain.scope_decision`). |
 | D5 | Same tenant, other location → `QUARANTINED SCOPE_MISMATCH`, with no employee lookup | The punch is never applied at the new location, even when the employee exists there (e101), and existence is not probed. The tenant may see its own punch in review. |
 | D6 | Other tenant → `REJECTED CAPTURE_SCOPE_FOREIGN` with `stored_for_review: false`; nothing stored except the ledger result code | Storing it under tenant B would disclose tenant A's data to B, and B's token cannot authorize writing to A. The device keeps it locally and the reassignment guard protects it. A DB `CHECK (capture_tenant_id IS NULL OR capture_tenant_id = tenant_id)` enforces this. |
-| D7 | Legacy ops (no capture) under `LEGACY_CAPTURE_POLICY=stable_device` (default) are applied only if the device record never changed scope (`devices.scope_changed_at IS NULL`, set by a trigger) and the op does not predate the device identity (`device_time ≥ created_at − MAX_CLOCK_SKEW`). Otherwise `CAPTURE_SCOPE_UNKNOWN`. `quarantine` preserves every legacy op. | A location is never inferred from a token issued after a move. Old clients keep working during rollout. Switch to `quarantine` once every client sends capture. |
+| D7 | **Superseded in Phase 1.1 by [ADR-002](adr/ADR-002-legacy-capture-scope.md): the default is now `quarantine`, and `stable_device` also requires `scope_history_complete`.** Original: legacy ops (no capture) under `LEGACY_CAPTURE_POLICY=stable_device` (default) are applied only if the device record never changed scope (`devices.scope_changed_at IS NULL`, set by a trigger) and the op does not predate the device identity (`device_time ≥ created_at − MAX_CLOCK_SKEW`). Otherwise `CAPTURE_SCOPE_UNKNOWN`. `quarantine` preserves every legacy op. | A location is never inferred from a token issued after a move. Old clients keep working during rollout. Switch to `quarantine` once every client sends capture. |
 | D8 | `QUARANTINED` is returned only for `X-Clock-Protocol: 2`. Protocol-1 clients get `REJECTED` + the same `code` + `stored_for_review: true`. | Old clients treat unknown statuses as "retry", which would block their queue forever. They already treat `REJECTED` as permanent. The stored result is canonical; only rendering differs. |
 | D9 | `_apply` re-reads the `devices` row `FOR SHARE` before claiming the op. If it no longer grants the token's scope → `RETRY DEVICE_SCOPE_CHANGED`, nothing written. | Closes the window between `verify()` and the write. A concurrent `UPDATE devices` waits for in-flight ops. |
 | D10 | Reassignment guard in the client library (`DeviceReassignment`, `DeviceScopeStore`), persisted in local-only `device_scope` | One state row gates `PunchRepository.punch` inside the same SQLite write transaction, so the check cannot race a punch, and the state survives restarts. Draining uses the SDK's normal `uploadData`; there is no second upload engine. |
@@ -166,17 +166,28 @@ and product decision, not set here). It is not replicated. Resolved rows can be 
 |---|---|
 | Old client → new server | Legacy ops: D7. QUARANTINED is rendered REJECTED + `stored_for_review: true`, permanent and not retried. Hashes unchanged (`test_legacy_op_hash_is_unchanged_by_phase_1`). |
 | New client → new server | Full Phase 1 behavior |
-| New client → **old** server | Ops with `capture` fail `extra="forbid"` with REJECTED `INVALID_OP`. The client keeps them in `rejected_uploads` (`server_preserved = 0`), so nothing is lost, but they are not applied. Deploy the server first; do not roll the server back while protocol-2 clients are deployed (see rollback). |
+| New client → **old** server | Phase 1.1 (R2): the response has no `protocol`, so the client refuses the acknowledgement, **keeps every op queued** and reports `INCOMPATIBLE_BACKEND`; it resumes by itself once a protocol-2 server answers ([protocol-and-acknowledgements.md](protocol-and-acknowledgements.md)). (In Phase 1 these ops were dequeued as local `INVALID_OP` records.) |
 | Processed before the upgrade | Replays return the stored result. Old `REJECTED EMPLOYEE_NOT_FOUND` results stay as they were; those punches exist only in the device's `rejected_uploads`, which the guard now protects. |
 
 ## Rollback
 
 1. Roll back **clients first** (old clients work against the new server).
 2. Then the server code. The schema can stay (additive). If required, drop only the trigger and function (SQL above).
-3. Before a server rollback, if any protocol-2 client remains, its ops will be `INVALID_OP` and kept locally, not lost.
-   Re-upload needs a later client fix.
+3. Since Phase 1.1, a server rollback with protocol-2 clients deployed pauses their uploads (queue kept,
+   `INCOMPATIBLE_BACKEND`) instead of discarding ops. Uploads resume after the server is restored.
+4. Phase 1.1 schema additions (`devices.scope_history_complete`, `enrollment_codes.request_id`) are additive and can
+   stay on rollback.
 
 ## Remaining risks
+
+> Phase 1.1 status. The risks below were written for Phase 1. These are now addressed:
+> - legacy heuristic: ADR-002, quarantine by default;
+> - SCOPE_CHANGED availability: explicit states and `adoptServerScope()`, see
+>   [reassignment-state-machine.md](reassignment-state-machine.md);
+> - ENROLLING crash: scenario 25.
+>
+> Still open: the compile and run gap, Swift API names, device-only `CAPTURE_SCOPE_FOREIGN` / `INVALID_OP` records,
+> and the missing review-resolution workflow.
 
 - Nothing is compiled or run, on either client or the server.
 - Swift uses SDK API names not verified against powersync-swift.

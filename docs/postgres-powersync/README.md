@@ -17,6 +17,10 @@ There is no DynamoDB-to-PostgreSQL projection and no CDC worker.
 | [Location sync demo](location-demo.md) | Two SDK devices: location scoping, moves, offline catch-up, forged token, same location_id in two tenants, safe location switch |
 | [Testing](testing.md) | Scenario-to-test matrix and the raw logs in [evidence/](evidence) |
 | [Phase 1: punch preservation and capture scope](punch-preservation.md) | C1/C2 design, migration, API, compatibility, rollback, reviewer checklist (NOT RUN) |
+| [Protocol and acknowledgements](protocol-and-acknowledgements.md) | Phase 1.1: negotiated upload protocol, per-status acknowledgement validation, incompatibility state, downgrades |
+| [Transactions and locking](transactions-and-locking.md) | Phase 1.1: per-op transaction, lock order, R6 employee row lock, deadlock analysis, benchmark plan |
+| [Reassignment state machine](reassignment-state-machine.md) | Phase 1.1: persisted transitions, failure/crash recovery matrix, availability states |
+| [ADR-002 legacy capture scope](adr/ADR-002-legacy-capture-scope.md), [ADR-003 recoverable enrollment](adr/ADR-003-recoverable-enrollment.md) | Phase 1.1 decisions |
 | [Setup and demo](../../pg-powersync/README.md) | Local setup and Windows PowerShell commands |
 | [Recommendation](recommendation.md) | Concise engineering recommendation |
 

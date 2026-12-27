@@ -132,3 +132,16 @@ none of the existing workflows covers `pg-powersync/`.
 | R12 per-database locks | — | scenario 27 (a slow enrollment on one database does not block another; registry empty afterwards) | `RecoveryTests.testTransitionLocksArePerDatabaseAndBounded` |
 | R13 initial enrollment recovery | (server path covered by `test_enrollment_recovery.py`) | scenario 28 (lost response after commit, new `AuthClient` instance recovers the same identity, journal holds no code, code stays single-use) | `RecoveryTests.testEnrollmentJournalIsDurableAndHoldsNoCode` |
 | R14 reconnect failures | — | scenario 26 (step failure + reconnect failure recorded with the original kept; `ReconnectFailed` after a good switch; `RETRY_RECONNECT`; `resume()` recovers) | — (logic mirrors Kotlin) |
+
+## Phase 1.3: tests written, NOT RUN
+
+Proposed execution: [verification-plan.md](verification-plan.md) (the workflow is a draft, not active).
+
+| Finding | Kotlin | Swift |
+|---|---|---|
+| R15 transmitted credential is gated | `GatedSenderTest` (initial, forced refresh into another tenant after 401 never sent, same-tenant location change sent, concurrent replacement after gating not sent, no refresh on non-401) | `GatedSenderTests` (same cases) |
+| R16 journal persistence errors | `EnrollmentJournalTest` (missing, corrupted, unreadable, failed write, failed cleanup, refusal before transmission) | `EnrollmentJournalTests` (missing, corrupted, unreadable, failed write, refusal before transmission; cleanup failure not simulated) |
+| R17 original code required | `EnrollmentJournalTest` (mismatch refused, stays pending until abandoned, legacy entries accepted); scenario 28 extended; scenario 29 (demo `Device.enroll()` across a restart) | `EnrollmentJournalTests.testPendingAttemptRequiresTheOriginalCode`, `RecoveryTests` journal case |
+
+Verification preparation: `REQUIRE_DATABASE=1` / `REQUIRE_STACK=1` turn skipped integration and e2e tests into
+failures.

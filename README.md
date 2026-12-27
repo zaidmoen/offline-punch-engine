@@ -14,7 +14,8 @@ Synthetic data only. No company code, data or credentials.
 | [Synchronization (write path)](docs/synchronization-flow.md) | The 12-step punch lifecycle, retries, duplicates |
 | [Client data flow (read path)](docs/client-data-flow.md) | How clients receive data in Option C and Option B |
 | [DynamoDB → PowerSync integration](docs/dynamodb-powersync-integration.md) | Streams, projection, checkpoints, replay, reconciliation |
-| [Failure scenarios](docs/failure-scenarios.md) | 27 scenarios, each tied to a test |
+| [Failure scenarios](docs/failure-scenarios.md) | Existing evidence and additional validation scenarios |
+| [Transaction recovery ADR](docs/adr/ADR-002-transaction-recovery.md) | Atomic authorization and conservative recovery from database faults (validation pending) |
 | [Technology comparison](docs/technology-comparison.md) | A vs B vs C; documented vs verified |
 | [Migration strategy](docs/migration-strategy.md) | Shadow, canary, rollback |
 | [Testing report](docs/testing-report.md) | Results and raw logs in [docs/test-evidence](docs/test-evidence) |

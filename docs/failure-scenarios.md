@@ -33,6 +33,23 @@ Each row says what happens and which test proves it. "Py" = `poc/backend/tests`,
 | 26 | Naive at-most-once client (negative control) | Loses the punch, which shows why the outbox design is required | Py `test_at_most_once_client_would_lose_punches` |
 | 27 | Revoked device still reads via PowerSync | **Gap:** readable until JWT expiry (≤ 10 min) | E2E `test_revocation_gap…` |
 
+## New hardening scenarios (validation pending)
+
+The following regression tests are added in `poc/backend/tests/test_sync.py`; they have not yet been executed.
+The original evidence above is historical and is not a claim that these new cases pass.
+
+| Scenario | Expected behaviour | Regression test |
+|---|---|---|
+| Indexed conflict or throttling on an op/guard action | Retry, not a false duplicate or permanent rejection | `test_indexed_cancellation_does_not_falsely_reject_punch` |
+| Retry budget exhausted | Same FIFO batch remains retryable, no rejection record | `test_transient_cancellation_exhaustion_keeps_exact_fifo_batch` |
+| Database response lost after commit | Original revision recovered, one journal row | `test_dynamodb_response_timeout_after_commit_recovers_original_result` |
+| Employee assignment changes mid-request | Reject without committing the punch | `test_employee_reassignment_between_authorize_and_commit_blocks_write` |
+| Session revoked or device moved mid-request | Authorization error without committing the punch | `test_session_revocation_between_authorize_and_commit_blocks_write`, `test_device_reassignment_between_authorize_and_commit_blocks_write` |
+| Invalid transaction | Infrastructure error, not a false business rejection | `test_validation_cancellation_is_not_disguised_as_business_rejection` |
+| Capacity error or transport timeout before commit | Retry safely with the same operation ID | `test_retryable_write_failure_before_commit_keeps_operation` |
+
+See [ADR-002](adr/ADR-002-transaction-recovery.md) for the decision and remaining verification requirements.
+
 ## Recovery procedures
 
 ```mermaid

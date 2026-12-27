@@ -237,3 +237,9 @@ ALTER TABLE devices ALTER COLUMN scope_history_complete SET DEFAULT true;
 -- The client-generated id of the request that consumed the code. Lets the SAME request recover a response lost
 -- after commit (same device identity, fresh secret) without making the code reusable by any other request.
 ALTER TABLE enrollment_codes ADD COLUMN IF NOT EXISTS request_id text;
+
+-- ------------------------------------------------------------------ Phase 1.2 (R11): session first use
+-- Set once, the first time the session's credentials are presented to the API (access token) or rotated (refresh).
+-- previous_hash IS NULL only proves "never refreshed"; this records "never used", which is what enrollment
+-- recovery must require before it replaces a session's refresh secret.
+ALTER TABLE device_sessions ADD COLUMN IF NOT EXISTS first_used_at timestamptz;

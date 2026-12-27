@@ -5,6 +5,11 @@ import clock.client.BackendApi
 import clock.client.ClockConnector
 import clock.client.DeviceReassignment
 import clock.client.DeviceScopeStore
+import clock.client.DeviceStatusReporter
+import clock.client.RequiredAction
+import clock.client.SwitchPhase
+import clock.client.UploadHealthStore
+import clock.client.UploadState
 import clock.client.FileTokenStore
 import clock.client.PunchRefused
 import clock.client.ReassignmentBlocked
@@ -13,6 +18,8 @@ import clock.client.PunchRepository
 import clock.client.clockSchema
 import com.powersync.DatabaseDriverFactory
 import com.powersync.PowerSyncDatabase
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
@@ -33,7 +40,10 @@ import kotlin.system.exitProcess
  *   clock-client reassign-crash <dir>   phase 1 of the reassignment restart test: begin(), then halt mid-switch
  *   clock-client reassign-resume <dir>  phase 2: new process resumes the reassignment
  *
- * Scenarios 13-19 (Phase 1: punch preservation and capture scope) are NOT RUN: written, not yet executed.
+ *   clock-client reassign-crash-enrolling <dir>  phase 1: halt right after the new tokens were persisted
+ *   clock-client reassign-resume-enrolling <dir> phase 2: resume() finishes the switch
+ *
+ * Scenarios 13-19 (Phase 1) and 20-26 (Phase 1.1) are NOT RUN: written, not yet executed.
  *
  * Prints PASS / FAIL / SKIP / OBSERVED per scenario; exit code 1 if anything FAILED.
  */
@@ -44,8 +54,8 @@ val admin = BackendApi(API)
 val RUN = UUID.randomUUID().toString().take(6)
 val results = mutableListOf<Triple<String, String, String>>()
 
-class Device(val name: String, val tenant: String, val location: String, dir: File) {
-    val apiProxy = FaultProxy.to(API)
+class Device(val name: String, val tenant: String, val location: String, dir: File, apiUrl: String = API) {
+    val apiProxy = FaultProxy.to(apiUrl)
     val psProxy = FaultProxy.to(POWERSYNC)
     val api = BackendApi(apiProxy.url)
     val auth = AuthClient(api, FileTokenStore(File(dir, "$name-tokens.json")))
@@ -138,6 +148,8 @@ fun main(args: Array<String>): Unit = runBlocking<Unit> {
         "restart-sync" -> restartSync(File(args[1]))
         "reassign-crash" -> reassignCrash(File(args[1]))
         "reassign-resume" -> reassignResume(File(args[1]))
+        "reassign-crash-enrolling" -> reassignCrashEnrolling(File(args[1]))
+        "reassign-resume-enrolling" -> reassignResumeEnrolling(File(args[1]))
         "location-demo" -> { locationDemo(); return@runBlocking }
         else -> all()
     }
@@ -316,6 +328,7 @@ suspend fun all() {
     }
 
     phaseOneScenarios(dir, a, e)
+    phaseOneOneScenarios(dir, e)
 
     listOf(a, b, other).forEach { runCatching { it.db.disconnect(); it.db.close() } }
     dir.deleteRecursively()
@@ -352,16 +365,19 @@ suspend fun phaseOneScenarios(dir: File, a: Device, e: List<String>) {
         "CLOCK_OUT preserved as EMPLOYEE_INACTIVE (server review + local receipt); clock left OPEN"
     }
 
-    scenario("15 legacy queued punch without capture metadata (pre-upgrade queue) on a never-moved device") {
-        // Invariant: an op queued by an older client is still applied when the device record has one scope for life.
+    scenario("15 legacy queued punch without capture metadata (pre-upgrade queue) is preserved, not applied") {
+        // Invariant (R5): an op queued by an older client has no provable capture scope: with the default policy it
+        // is preserved for review (CAPTURE_SCOPE_UNKNOWN), never booked; the queue still drains.
         val id = UUID.randomUUID().toString()
         a.db.writeTransaction { tx ->
             tx.execute("INSERT INTO punches(id, op_id, device_seq, employee_id, punch_type, device_time) VALUES(?,?,?,?,?,?)",
                 listOf(id, UUID.randomUUID().toString(), 900_000L, e[1], "BREAK_START", Instant.now().toString()))
         }
-        waitUntil("legacy op drained") { a.repo.pendingUploads() == 0L && a.str("SELECT outcome FROM punches WHERE id=?", id) != null }
-        check(serverPunches("tenant-a", listOf(id)) == 1, "legacy op applied once")
-        "legacy op (no capture) applied under the stable_device policy"
+        waitUntil("legacy op drained and preserved") {
+            a.repo.pendingUploads() == 0L && a.str("SELECT code || ':' || server_preserved FROM rejected_uploads WHERE punch_id=?", id) == "CAPTURE_SCOPE_UNKNOWN:1"
+        }
+        check(serverPunches("tenant-a", listOf(id)) == 0, "legacy op not applied")
+        "legacy op (no capture) preserved as CAPTURE_SCOPE_UNKNOWN under the default quarantine policy"
     }
 
     val c = Device("tabletC", "tenant-a", "loc-a1", dir).apply { enroll() }
@@ -497,3 +513,135 @@ suspend fun restartSync(dir: File) {
 
 /** Nullable column holder (row mappers must return a non-null value). */
 data class Box(val v: String?)
+
+
+/** Phase 1.1 (R1-R5, R9). NOT RUN: written, not yet executed. */
+suspend fun phaseOneOneScenarios(dir: File, e: List<String>) {
+    val stub = StubBackend(API)
+    val g = Device("tabletG", "tenant-a", "loc-a1", dir, apiUrl = stub.url).apply { enroll() }
+    scenario("20 backend without protocol support: queue kept, actionable state, automatic recovery") {
+        // Invariant (R2): a protocol-less (pre-capture) backend never causes a dequeue; recovery needs no user action.
+        g.connect()
+        waitUntil("G synced") { g.db.currentStatus.hasSynced == true }
+        stub.impersonateLegacyServer = true
+        val id = g.repo.punch(e[0], "BREAK_START")
+        waitUntil("legacy server answered at least twice", 30_000) { stub.uploadsSeen >= 2 }
+        check(g.repo.pendingUploads() == 1L, "punch still queued")
+        check(g.count("SELECT count(*) FROM rejected_uploads WHERE punch_id=?", id) == 0L, "no local rejection recorded")
+        check(UploadHealthStore.current(g.db).state == UploadState.INCOMPATIBLE_BACKEND, "incompatibility persisted")
+        check(DeviceStatusReporter(g.db).status().let { it.requiredAction == RequiredAction.RESTORE_COMPATIBLE_BACKEND && it.canRecordPunches },
+            "actionable state; recording continues")
+        stub.impersonateLegacyServer = false
+        waitUntil("recovered") { g.repo.pendingUploads() == 0L && g.str("SELECT outcome FROM punches WHERE id=?", id) != null }
+        check(UploadHealthStore.current(g.db).state == UploadState.OK, "state back to OK")
+        check(serverPunches("tenant-a", listOf(id)) == 1, "applied exactly once after recovery")
+        "kept ${stub.uploadsSeen} legacy answers queued; recovered automatically"
+    }
+
+    val h = Device("tabletH", "tenant-a", "loc-a1", dir).apply { enroll() }
+    scenario("21 enrollment failure during reassignment reconnects and keeps a retryable ENROLLING state") {
+        // Invariant (R1): a failed step never leaves sync disconnected; the persisted request id makes the retry safe.
+        h.connect()
+        waitUntil("H synced") { h.db.currentStatus.hasSynced == true }
+        h.reassignment.begin()
+        var firstRid: String? = null
+        val failure = runCatching {
+            h.reassignment.complete({ rid -> firstRid = rid; throw java.io.IOException("network down during enrollment") }, { h.connect() })
+        }.exceptionOrNull()
+        check(failure is java.io.IOException, "failure surfaced ($failure)")
+        check(h.scopes.current()?.phase == SwitchPhase.ENROLLING, "phase stays ENROLLING")
+        check(h.str("SELECT enroll_request_id FROM device_scope WHERE id='current'") == firstRid, "request id persisted")
+        waitUntil("sync reconnected with the old identity") { h.db.currentStatus.connected }
+        check(runCatching { h.repo.punch(e[0], "BREAK_END") }.exceptionOrNull() is PunchRefused, "punching still paused")
+        var secondRid: String? = null
+        h.reassignment.complete({ rid -> secondRid = rid; h.auth.enroll(enrollmentCode("tenant-a", "loc-a2"), "tabletH", rid) }, { h.connect() })
+        check(secondRid == firstRid, "retry reused the same request id")
+        check(h.scopes.current()?.locationId == "loc-a2", "switch completed")
+        "failure reconnected; retry with the same request id completed"
+    }
+
+    val k = Device("tabletK", "tenant-a", "loc-a1", dir).apply { enroll() }
+    scenario("22 lost enrollment response is recovered with the same identity") {
+        // Invariant (R4): the server-side commit of a lost enrollment is recovered, not duplicated, and the code is not reusable.
+        k.connect(); waitUntil("K synced") { k.db.currentStatus.hasSynced == true }
+        val code = enrollmentCode("tenant-a", "loc-a2")
+        var lostDevice: String? = null
+        k.reassignment.begin()
+        runCatching {
+            k.reassignment.complete({ rid ->
+                lostDevice = admin.enroll(code, "tabletK", rid).scope.deviceId   // committed on the server, response "lost"
+                throw java.io.IOException("response lost")
+            }, { k.connect() })
+        }
+        k.reassignment.complete({ rid -> k.auth.enroll(code, "tabletK", rid) }, { k.connect() })
+        check(k.scopes.current()?.deviceId == lostDevice, "same device identity as the lost response")
+        check(runCatching { admin.enroll(code, "attacker", UUID.randomUUID().toString()) }.isFailure, "code not reusable")
+        "recovered device $lostDevice; code still single-use"
+    }
+
+    val m = Device("tabletM", "tenant-a", "loc-a1", dir).apply { enroll() }
+    scenario("23 concurrent complete() calls perform the switch once") {
+        // Invariant (R9): transitions are serialized; exactly one enrollment happens.
+        m.connect(); waitUntil("M synced") { m.db.currentStatus.hasSynced == true }
+        m.reassignment.begin()
+        val enrollments = java.util.concurrent.atomic.AtomicInteger()
+        val outcomes = coroutineScope {
+            List(2) {
+                async {
+                    runCatching {
+                        m.reassignment.complete({ rid -> enrollments.incrementAndGet(); m.auth.enroll(enrollmentCode("tenant-a", "loc-a2"), "tabletM", rid) }, { m.connect() })
+                    }
+                }
+            }.map { it.await() }
+        }
+        check(outcomes.count { it.isSuccess } == 1 && enrollments.get() == 1, "one switch, one enrollment ($outcomes)")
+        check((outcomes.first { it.isFailure }.exceptionOrNull() as? ReassignmentBlocked)?.reason == "NOT_STARTED", "the other saw the completed state")
+        "one success, one NOT_STARTED, one enrollment"
+    }
+
+    val n = Device("tabletN", "tenant-a", "loc-a1", dir).apply { enroll() }
+    scenario("24 server-side move while offline: explicit status, offline adoption with an empty queue") {
+        // Invariant (R3): no punch is recorded under an unconfirmed scope; adoption is explicit and keeps pending ops.
+        n.connect(); waitUntil("N synced") { n.db.currentStatus.hasSynced == true }
+        pgExec("UPDATE devices SET location_id='loc-a2' WHERE id=?", n.deviceId())
+        n.scopes.observeToken(n.auth.accessToken(forceRefresh = true).let { n.auth.currentTokens()!! })  // what the connector does
+        n.network = false
+        val st = DeviceStatusReporter(n.db).status()
+        check(!st.canRecordPunches && st.requiredAction == RequiredAction.ADOPT_SERVER_SCOPE && st.observedLocationId == "loc-a2", "explicit state ($st)")
+        check(runCatching { n.repo.punch("e103", "CLOCK_IN") }.exceptionOrNull() is PunchRefused, "refused before adoption")
+        n.reassignment.adoptServerScope { n.connect() }                 // offline: no network call needed
+        check(n.scopes.current()?.let { it.state == ScopeState.ACTIVE && it.locationId == "loc-a2" } == true, "adopted offline")
+        val p = n.repo.punch("e103", "CLOCK_IN")                        // e103 is a loc-a2 employee
+        n.network = true
+        waitUntil("applied at loc-a2") { n.repo.pendingUploads() == 0L && serverPunches("tenant-a", listOf(p)) == 1 }
+        "status ADOPT_SERVER_SCOPE; adopted offline; next punch applied at loc-a2"
+    }
+    listOf(g, h, k, m, n).forEach { runCatching { it.db.disconnect(); it.db.close() } }
+    stub.close()
+}
+
+suspend fun reassignCrashEnrolling(dir: File) {
+    dir.mkdirs()
+    val d = Device("reassign2", "tenant-a", "loc-a1", dir).apply { enroll() }
+    d.reassignment.begin()
+    d.reassignment.complete({ rid ->
+        d.auth.enroll(enrollmentCode("tenant-a", "loc-a2"), "reassign2", rid)    // tokens persisted ...
+        println("PASS: reassignment ENROLLING crash phase 1 — new tokens persisted; halting JVM before CLEARING")
+        Runtime.getRuntime().halt(0)                                           // ... then the process dies
+        error("unreachable")
+    }, { d.connect() })
+}
+
+suspend fun reassignResumeEnrolling(dir: File) {
+    val d = Device("reassign2", "tenant-a", "loc-a1", dir)
+    scenario("25 crash after credential persistence during ENROLLING (new process)") {
+        // Invariant (R9): resume() finishes a switch whose new tokens were persisted, and reconnects.
+        check(d.scopes.current()?.phase == SwitchPhase.ENROLLING, "persisted ENROLLING")
+        check(d.reassignment.resume { d.connect() } == ScopeState.ACTIVE, "resume completed the switch")
+        check(d.scopes.current()?.locationId == "loc-a2", "new scope active")
+        waitUntil("connected after resume") { d.db.currentStatus.connected }
+        check(d.reassignment.resume { d.connect() } == ScopeState.ACTIVE, "repeated resume is a no-op")
+        "ENROLLING crash resumed to ACTIVE loc-a2; second resume idempotent"
+    }
+    runCatching { d.db.disconnect(); d.db.close() }
+}

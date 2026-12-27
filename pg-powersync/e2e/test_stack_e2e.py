@@ -5,6 +5,7 @@ The SDK-level behaviour (queue, retries, checkpoints) is covered by the Kotlin s
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import time
 import uuid
@@ -30,6 +31,9 @@ def up(url):
         return False
 
 
+# REQUIRE_STACK=1 (verification runs): a missing stack fails instead of skipping every test.
+if os.getenv("REQUIRE_STACK") == "1" and not (up(API + "/health") and up(PS + "/probes/liveness")):
+    raise RuntimeError("REQUIRE_STACK=1 but the compose stack (API + PowerSync) is not reachable")
 pytestmark = pytest.mark.skipif(not (up(API + "/health") and up(PS + "/probes/liveness")), reason="stack not running")
 
 

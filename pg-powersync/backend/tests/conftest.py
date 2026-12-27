@@ -34,6 +34,10 @@ def _reachable(url: str) -> bool:
         return False
 
 
+# Locally, integration tests are skipped when PostgreSQL is down. In verification runs set REQUIRE_DATABASE=1: an
+# unreachable database is then a hard failure, so a CI job can never pass with every integration test skipped.
+if os.getenv("REQUIRE_DATABASE") == "1" and not _reachable(TEST_DB):
+    raise RuntimeError(f"REQUIRE_DATABASE=1 but PostgreSQL is not reachable at {urlparse(TEST_DB).hostname}:{urlparse(TEST_DB).port}")
 needs_pg = pytest.mark.skipif(not _reachable(TEST_DB), reason="PostgreSQL not reachable")
 
 

@@ -310,25 +310,36 @@ public struct DeviceScopeStore: Sendable {
     }
 }
 
-/// Serializes reassignment transitions across tasks. An actor alone is not enough: actor methods interleave at
-/// every `await`, so a plain actor would let two complete() calls run their steps concurrently.
-actor TransitionLock {
-    static let shared = TransitionLock()
-    private var busy = false
-    private var waiters: [CheckedContinuation<Void, Never>] = []
-    func acquire() async {
-        if !busy { busy = true; return }
-        await withCheckedContinuation { waiters.append($0) }
+/// Serializes reassignment transitions per DATABASE (R12). An actor alone is not enough: actor methods interleave at
+/// every `await`, so waiters are parked on continuations. Instances that open the same file pass the same key and
+/// share one lock; independent databases never wait for each other. An entry exists only while a caller holds or
+/// waits for it, so the registry is bounded by concurrent callers.
+actor TransitionLocks {
+    static let shared = TransitionLocks()
+    private struct Entry { var busy = false; var users = 0; var waiters: [CheckedContinuation<Void, Never>] = [] }
+    private var entries: [String: Entry] = [:]
+
+    func acquire(_ key: String) async {
+        entries[key, default: Entry()].users += 1
+        if !entries[key]!.busy { entries[key]!.busy = true; return }
+        await withCheckedContinuation { entries[key]!.waiters.append($0) }   // resumed holding the lock
     }
-    func release() {
-        if waiters.isEmpty { busy = false } else { waiters.removeFirst().resume() }
+
+    func release(_ key: String) {
+        guard var e = entries[key] else { return }
+        e.users -= 1
+        if e.waiters.isEmpty { e.busy = false } else { e.waiters.removeFirst().resume() }
+        entries[key] = e.users == 0 ? nil : e
     }
+
+    func activeKeys() -> Int { entries.count }   // test aid
 }
 
 /// Same state machine as clients/kotlin/.../DeviceScope.kt (docs/postgres-powersync/reassignment-state-machine.md):
 /// begin() -> (drain via the SDK) -> complete(); resume() after a restart; abort() while DRAINING or ENROLLING
 /// without new tokens. Any failure inside complete() reconnects with the identity actually stored (R1); phases advance
-/// by compare-and-set and transitions are serialized (R9); ENROLLING retries reuse a persisted request id (R4).
+/// by compare-and-set and transitions are serialized per database (R9, R12); ENROLLING retries reuse a persisted
+/// request id (R4).
 /// Same tenant keeps local-only tables; another tenant requires every record without a server copy to be exported.
 public struct DeviceReassignment {
     let db: PowerSyncDatabaseProtocol
@@ -336,12 +347,17 @@ public struct DeviceReassignment {
     let scopes: DeviceScopeStore
     private static let unpreserved = "SELECT count(*) FROM rejected_uploads WHERE coalesce(server_preserved, 0) = 0"
 
-    public init(db: PowerSyncDatabaseProtocol, auth: AuthClient, scopes: DeviceScopeStore) { self.db = db; self.auth = auth; self.scopes = scopes }
+    /// The database's identity, e.g. the SQLite file path: every instance over the same file must pass the same key.
+    let databaseKey: String
+
+    public init(db: PowerSyncDatabaseProtocol, auth: AuthClient, scopes: DeviceScopeStore, databaseKey: String) {
+        self.db = db; self.auth = auth; self.scopes = scopes; self.databaseKey = databaseKey
+    }
 
     private func serialized<T>(_ body: () async throws -> T) async throws -> T {
-        await TransitionLock.shared.acquire()
-        do { let r = try await body(); await TransitionLock.shared.release(); return r }
-        catch { await TransitionLock.shared.release(); throw error }
+        await TransitionLocks.shared.acquire(databaseKey)
+        do { let r = try await body(); await TransitionLocks.shared.release(databaseKey); return r }
+        catch { await TransitionLocks.shared.release(databaseKey); throw error }
     }
 
     public func pendingUploads() async throws -> Int64 {

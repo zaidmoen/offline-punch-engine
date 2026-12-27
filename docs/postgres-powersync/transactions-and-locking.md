@@ -1,17 +1,27 @@
 # Upload transaction and locking strategy
 
 [clocks.py](../../pg-powersync/backend/clockapi/clocks.py) `ClockService._apply`, as of Phase 1.1.
-**Status: implemented, NOT run.** All costs below are estimates, not measurements.
+**Status: implemented, NOT run. No benchmark has been run; this document contains no measured result.**
+
+Every statement below is labelled with how it is known:
+
+| Label | Meaning |
+|---|---|
+| **[code]** | verified by reading this repository's implementation |
+| **[pg-docs]** | documented PostgreSQL behaviour; not observed on this stack |
+| **[assumption]** | an architectural assumption the design relies on |
+| **[hypothesis]** | an expected performance effect, to be measured |
+| **[unverified]** | functionality written but never executed (all new tests) |
 
 ## Boundaries
 
-There is one transaction per op: `with db.connection() as conn, conn.transaction()` in `apply_one`, under PostgreSQL's
+**[code]** There is one transaction per op: `with db.connection() as conn, conn.transaction()` in `apply_one`, under PostgreSQL's
 default **READ COMMITTED**. A batch is a loop of independent op transactions. On `SerializationFailure`,
 `DeadlockDetected` or a known unique race, the op is retried up to 3 times, then returns `RETRY`.
 
 ## Lock acquisition order
 
-Every op takes its locks in this order and releases all of them at COMMIT or ROLLBACK:
+**[code]** Every op takes its locks in this order and releases all of them at COMMIT or ROLLBACK:
 
 | # | Statement | Lock | Purpose |
 |---|---|---|---|
@@ -25,22 +35,25 @@ Every op takes its locks in this order and releases all of them at COMMIT or ROL
 
 ## R6: why the employee row lock
 
-The only employee mutation path is the inbound `EMPLOYEE-UPSERT` (`INSERT … ON CONFLICT DO UPDATE`), which locks the
+**[code]** The only employee mutation path is the inbound `EMPLOYEE-UPSERT` (`INSERT … ON CONFLICT DO UPDATE`), which locks the
 row but takes **no** advisory lock. Before 1.1 the status was read with a plain `SELECT` before any lock, so a
 deactivation could commit between the read and the op's commit.
 
 Moving the read after the advisory lock alone would not have helped, because the inbound path never takes that lock.
-With `FOR SHARE`:
+With `FOR SHARE` (**[pg-docs]**: row-level lock conflicts, and READ COMMITTED re-checking an updated row before
+locking it):
 - If the deactivation holds the row, the op waits; READ COMMITTED re-evaluates the locked row and sees `inactive`,
   giving an `EMPLOYEE_INACTIVE` review.
 - If the op holds the row, the deactivation's `UPDATE` waits until the op commits.
 
 Either way, the status acted on is the status at commit. Tests: `test_concurrency.py`.
 
-The advisory lock is taken **before** the row lock. Punches of one employee therefore queue on the advisory lock
-instead of piling up as concurrent share lockers (MultiXact) on the employee row.
+**[code]** The advisory lock is taken **before** the row lock. **[hypothesis]** Punches of one employee should
+therefore queue on the advisory lock instead of accumulating as concurrent share lockers on the employee row.
 
 ## Deadlock analysis
+
+**[code]** Derived from the statements each path issues. **[unverified]** The deadlock test has not been run.
 
 | Path | Locks, in order | Cycle with the upload op? |
 |---|---|---|
@@ -55,20 +68,23 @@ upserting several employees could wait on several ops in turn. That is a delay, 
 
 ## Additional database work per op (vs 9358204)
 
-| Added | When | Cost (estimate) |
-|---|---|---|
-| Device row `FOR SHARE` (+1 round trip) | every op | Sub-millisecond read. A row lock writes the locker into the tuple header: one heap page dirtied and one WAL record per op. A MultiXact is created when several ops of the same device overlap. |
-| Employee row `FOR SHARE` (replaces the plain `SELECT`, no extra round trip) | ops that reach the employee check | Same tuple-header write and WAL record. Concurrent punches of one employee are serialized by the advisory lock, so normally a single locker. |
-| `punch_review_queue` insert (instead of punch/clock/outbox writes) | quarantined ops | Cheaper than an applied op |
+| Added | When | What is known | Expected effect |
+|---|---|---|---|
+| Device row `FOR SHARE` | every op | **[code]** one additional statement and network round trip per op. **[pg-docs]** a row lock is recorded in the row's tuple header, so taking it modifies the heap page and is WAL-logged; when more than one transaction holds a share lock on the same row, PostgreSQL tracks them in a MultiXact. | **[hypothesis]** extra latency of one round trip plus a small write per op, and MultiXact overhead only when ops of one device overlap. The size of each is not known until measured. |
+| Employee row `FOR SHARE` | ops that reach the employee check | **[code]** replaces a plain `SELECT`: same number of statements. **[pg-docs]** same tuple-header and WAL behaviour as above. | **[hypothesis]** usually a single locker, because the advisory lock serializes punches of one employee first. |
+| `punch_review_queue` insert | quarantined ops | **[code]** one insert replaces the punch, clock, conflict and outbox writes of an applied op. | **[hypothesis]** fewer writes than an applied op. Not measured. |
+| `device_sessions.first_used_at` update (Phase 1.2) | first verified API request of a session | **[code]** a conditional UPDATE, issued only while the column is NULL, so at most once per session. | **[hypothesis]** negligible. |
 
 ## Expected contention points
+
+**[hypothesis]** derived from the lock order; not observed:
 
 - One device sending concurrent batches: device-row MultiXact.
 - A device reassignment or revocation during uploads: the `UPDATE` waits for that device's in-flight ops.
 - One employee punched from several tablets at once: queues on the advisory lock (unchanged from before).
 - An inbound deactivation during that employee's punch: waits for the op.
 
-## Benchmark plan (not run)
+## Benchmark plan (not run; no results exist)
 
 A/B test of `9358204` against `HEAD` on the compose stack, using `pgbench` custom scripts (SQL level) and an asyncio
 httpx driver (HTTP level). No new infrastructure.

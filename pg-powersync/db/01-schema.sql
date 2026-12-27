@@ -224,3 +224,11 @@ CREATE TABLE IF NOT EXISTS punch_review_queue (
 );
 CREATE INDEX IF NOT EXISTS punch_review_queue_open
   ON punch_review_queue (tenant_id, received_at) WHERE review_status = 'NEEDS_REVIEW';
+
+-- ------------------------------------------------------------------ Phase 1.1 (R5): additive and idempotent
+-- scope_changed_at is only maintained since the devices_scope_change trigger exists. For a device created before
+-- that, NULL does NOT prove it never moved. ADD COLUMN gives every existing row FALSE ("history unknown"); the
+-- default then switches to TRUE for rows inserted afterwards, whose whole life the trigger covers. Re-running is a
+-- no-op (the column exists, the default is already TRUE), so devices created later are never downgraded.
+ALTER TABLE devices ADD COLUMN IF NOT EXISTS scope_history_complete boolean NOT NULL DEFAULT false;
+ALTER TABLE devices ALTER COLUMN scope_history_complete SET DEFAULT true;

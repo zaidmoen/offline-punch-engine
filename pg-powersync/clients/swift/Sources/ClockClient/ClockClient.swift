@@ -2,6 +2,7 @@
 // UNVERIFIED: not compiled or executed here (see Package.swift). The pre-Phase-1 contract was verified with the Kotlin
 // SDK; the Phase 1 additions (capture scope, QUARANTINED, DeviceReassignment) are NOT RUN on either client yet.
 // SDK API names used below (getStringOptional, disconnectAndClear(clearLocal:), CrudEntry.clientId) are unverified.
+import CryptoKit
 import Foundation
 import PowerSync
 
@@ -103,11 +104,19 @@ public struct BackendApi: Sendable {
 /// Proactive refresh 60 s before expiry; forced refresh after a 401; one refresh at a time (actor).
 /// R13: durable identity of the enrollment attempt in progress. Holds ONLY the client-generated request id, never the
 /// enrollment code. The id alone grants nothing (server: same code AND id, within the window, unused session).
+/// A pending attempt. codeFingerprint = SHA-256 of "requestId:code" (R17): lets the client insist on the ORIGINAL
+/// code without storing it. nil for entries written before R17.
+public struct PendingEnrollment: Equatable, Sendable { public let requestId: String; public let codeFingerprint: String? }
+
+public func enrollmentCodeFingerprint(requestId: String, code: String) -> String {
+    SHA256.hash(data: Data("\(requestId):\(code)".utf8)).map { String(format: "%02x", $0) }.joined()
+}
+
 public protocol EnrollmentJournal: Sendable {
     /// nil = no attempt pending. Throws EnrollmentJournalError (.corrupted / .unreadable); never guesses.
-    func pendingRequestId() throws -> String?
+    func pending() throws -> PendingEnrollment?
     /// Durable on return, or throws .writeFailed: the enrollment request must then not be sent.
-    func begin(_ requestId: String) throws
+    func begin(_ requestId: String, codeFingerprint: String) throws
     /// Removes the entry; an absent entry is success. Throws .cleanupFailed.
     func clear() throws
 }
@@ -118,6 +127,7 @@ public enum EnrollmentJournalError: Error, Equatable, Sendable {
     case unreadable(String)     // present but cannot be read
     case writeFailed(String)    // could not be made durable: do not transmit
     case cleanupFailed(String)  // enrollment succeeded, entry could not be removed
+    case codeMismatch           // R17: a pending attempt exists for another code; nothing was sent
 }
 
 /// File-backed journal (app-private container); `.atomic` writes go to a temporary file that replaces the target.
@@ -125,7 +135,7 @@ public struct FileEnrollmentJournal: EnrollmentJournal {
     let url: URL
     public init(url: URL) { self.url = url }
 
-    public func pendingRequestId() throws -> String? {
+    public func pending() throws -> PendingEnrollment? {
         guard FileManager.default.fileExists(atPath: url.path) else { return nil }
         let data: Data
         do { data = try Data(contentsOf: url) } catch { throw EnrollmentJournalError.unreadable("\(url.path): \(error)") }
@@ -133,12 +143,13 @@ public struct FileEnrollmentJournal: EnrollmentJournal {
             throw EnrollmentJournalError.corrupted("\(url.path) is not a JSON object")
         }
         guard let id = obj["request_id"] as? String, !id.isEmpty else { throw EnrollmentJournalError.corrupted("\(url.path) has no request_id") }
-        return id
+        if let fp = obj["code_fingerprint"], !(fp is String) { throw EnrollmentJournalError.corrupted("\(url.path) has a malformed code_fingerprint") }
+        return PendingEnrollment(requestId: id, codeFingerprint: obj["code_fingerprint"] as? String)
     }
 
-    public func begin(_ requestId: String) throws {
+    public func begin(_ requestId: String, codeFingerprint: String) throws {
         do {
-            let data = try JSONSerialization.data(withJSONObject: ["request_id": requestId])
+            let data = try JSONSerialization.data(withJSONObject: ["request_id": requestId, "code_fingerprint": codeFingerprint], options: [.sortedKeys])
             try data.write(to: url, options: [.atomic])
         } catch { throw EnrollmentJournalError.writeFailed("\(url.path): \(error)") }
     }
@@ -165,8 +176,16 @@ public actor AuthClient {
         let rid: String
         if let requestId { rid = requestId }
         else if let journal {
-            if let pending = try journal.pendingRequestId() { rid = pending }
-            else { rid = UUID().uuidString.lowercased(); try journal.begin(rid) }
+            if let pending = try journal.pending() {
+                // R17: a retry must present the ORIGINAL code (checked by fingerprint; the code is never stored).
+                if let fp = pending.codeFingerprint, fp != enrollmentCodeFingerprint(requestId: pending.requestId, code: code) {
+                    throw EnrollmentJournalError.codeMismatch
+                }
+                rid = pending.requestId
+            } else {
+                rid = UUID().uuidString.lowercased()
+                try journal.begin(rid, codeFingerprint: enrollmentCodeFingerprint(requestId: rid, code: code))
+            }
         } else { rid = UUID().uuidString.lowercased() }
         let t = api.tokens(try await api.call("v1/auth/enroll", body: ["enrollment_code": code, "device_label": label,
                                                                         "enrollment_request_id": rid]))
@@ -183,6 +202,9 @@ public actor AuthClient {
 
     /// Explicit operator decision: drop a pending attempt (corrupted journal, or the original code expired).
     public func abandonPendingEnrollment() throws { try journal?.clear() }
+
+    /// True while an attempt is journaled but its tokens were not stored yet (retry with the original code).
+    public func hasPendingEnrollment() throws -> Bool { try journal?.pending() != nil }
 
     public func currentTokens() -> Tokens? { store.load() }
 

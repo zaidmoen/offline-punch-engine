@@ -13,6 +13,11 @@ import clock.client.UploadState
 import clock.client.FileTokenStore
 import clock.client.PunchRefused
 import clock.client.ReassignmentBlocked
+import clock.client.ReconnectFailed
+import clock.client.RecoveryState
+import clock.client.RecoveryStatusStore
+import clock.client.TenantTransitionIncomplete
+import clock.client.TransitionLocks
 import clock.client.ScopeState
 import clock.client.PunchRepository
 import clock.client.clockSchema
@@ -43,7 +48,7 @@ import kotlin.system.exitProcess
  *   clock-client reassign-crash-enrolling <dir>  phase 1: halt right after the new tokens were persisted
  *   clock-client reassign-resume-enrolling <dir> phase 2: resume() finishes the switch
  *
- * Scenarios 13-19 (Phase 1) and 20-25 (Phase 1.1) are NOT RUN: written, not yet executed.
+ * Scenarios 13-19 (Phase 1), 20-25 (Phase 1.1) and 26-28 plus the extended 18 (Phase 1.2) are NOT RUN.
  *
  * Prints PASS / FAIL / SKIP / OBSERVED per scenario; exit code 1 if anything FAILED.
  */
@@ -442,13 +447,31 @@ suspend fun phaseOneScenarios(dir: File, a: Device, e: List<String>) {
         val blocked = runCatching { f.reassignment.complete({ rid -> f.auth.enroll(enrollmentCode("tenant-b", "loc-b1"), "tabletF", rid) }, { f.connect() }) }.exceptionOrNull()
         check(blocked is ReassignmentBlocked && blocked.reason == "UNEXPORTED_UNPRESERVED_RECORDS", "blocked before clearing ($blocked)")
         check(f.count("SELECT count(*) FROM rejected_uploads WHERE id='legacy-f'") == 1L, "record still on device")
+        // R10: tenant-b tokens are stored, the database still holds tenant-a: nothing may connect tenant-b.
+        check(f.auth.currentTokens()?.scope?.tenantId == "tenant-b", "new tenant tokens already stored")
+        check(f.scopes.current()?.let { it.tenantId == "tenant-a" && it.phase == SwitchPhase.CLEARING } == true, "database scope still tenant-a/CLEARING")
+        check(RecoveryStatusStore.current(f.db).state == RecoveryState.RECONNECT_DEFERRED, "failure-path reconnect deferred, recorded")
+        val tenantARows = f.count("SELECT count(*) FROM employees WHERE tenant_id='tenant-a'")
+        f.connect()                                                   // the app's normal connect: must be refused
+        check(runCatching { f.connector.fetchCredentials() }.exceptionOrNull() is TenantTransitionIncomplete, "credentials refused by the sync gate")
+        delay(7_000)                                                  // > one SDK retry interval
+        check(!f.db.currentStatus.connected, "SDK did not connect tenant-b")
+        check(f.count("SELECT count(*) FROM employees WHERE tenant_id='tenant-b'") == 0L, "no tenant-b row arrived")
+        check(f.count("SELECT count(*) FROM employees WHERE tenant_id='tenant-a'") == tenantARows, "tenant-a data untouched (no premature clear)")
+        check(DeviceStatusReporter(f.db).status().requiredAction == RequiredAction.EXPORT_UNPRESERVED_RECORDS, "actionable state")
+        check(f.reassignment.resume { f.connect() } == ScopeState.SWITCHING, "resume after a restart stays blocked, no connect")
+        check(!f.db.currentStatus.connected && f.count("SELECT count(*) FROM rejected_uploads WHERE id='legacy-f'") == 1L, "still preserved, still offline")
         val exported = f.reassignment.exportUnpreserved()
         check(exported.length() == 1, "export contains the record")
         f.reassignment.markExported(listOf("legacy-f"))
         f.reassignment.complete({ error("tokens already stored; must not enroll again") }, { f.connect() })
-        check(f.scopes.current()?.tenantId == "tenant-b", "tenant-b active")
+        check(f.scopes.current()?.let { it.tenantId == "tenant-b" && it.state == ScopeState.ACTIVE } == true, "tenant-b active")
         check(f.count("SELECT count(*) FROM rejected_uploads") == 0L, "no tenant-a records left after export + full clear")
-        "blocked until export; then full clear and tenant-b scope"
+        check(RecoveryStatusStore.current(f.db).state == RecoveryState.OK, "recovery OK after activation")
+        waitUntil("tenant-b synced only after activation") {
+            f.count("SELECT count(*) FROM employees WHERE tenant_id='tenant-b'") > 0L && f.count("SELECT count(*) FROM employees WHERE tenant_id='tenant-a'") == 0L
+        }
+        "tenant-b refused while tenant-a data remained; resume stayed blocked; export -> clear -> tenant-b synced"
     }
     listOf(c, d, f).forEach { runCatching { it.db.disconnect(); it.db.close() } }
 }
@@ -616,7 +639,55 @@ suspend fun phaseOneOneScenarios(dir: File, e: List<String>) {
         waitUntil("applied at loc-a2") { n.repo.pendingUploads() == 0L && serverPunches("tenant-a", listOf(p)) == 1 }
         "status ADOPT_SERVER_SCOPE; adopted offline; next punch applied at loc-a2"
     }
-    listOf(g, h, k, m, n).forEach { runCatching { it.db.disconnect(); it.db.close() } }
+    val p = Device("tabletP", "tenant-a", "loc-a1", dir).apply { enroll() }
+    scenario("26 reconnect failures are recorded and surfaced, never swallowed") {
+        // Invariant (R14): every library reconnect attempt ends in a recorded, actionable outcome.
+        p.connect(); waitUntil("P synced") { p.db.currentStatus.hasSynced == true }
+        p.reassignment.begin()
+        val stepFailure = runCatching {
+            p.reassignment.complete({ throw java.io.IOException("enrollment endpoint unreachable") }, { throw IllegalStateException("radio off") })
+        }.exceptionOrNull()
+        check(stepFailure is java.io.IOException && stepFailure.suppressed.any { it.message == "radio off" }, "original kept, reconnect error attached")
+        RecoveryStatusStore.current(p.db).let {
+            check(it.state == RecoveryState.RECONNECT_FAILED && it.error!!.contains("enrollment endpoint") && it.reconnectError!!.contains("radio off"), "both recorded ($it)")
+        }
+        val afterSwitch = runCatching {
+            p.reassignment.complete({ rid -> p.auth.enroll(enrollmentCode("tenant-a", "loc-a2"), "tabletP", rid) }, { throw IllegalStateException("radio off") })
+        }.exceptionOrNull()
+        check(afterSwitch is ReconnectFailed, "successful switch, failed reconnect is surfaced ($afterSwitch)")
+        check(p.scopes.current()?.let { it.state == ScopeState.ACTIVE && it.locationId == "loc-a2" } == true, "state consistent: ACTIVE loc-a2")
+        check(DeviceStatusReporter(p.db).status().requiredAction == RequiredAction.RETRY_RECONNECT, "status says RETRY_RECONNECT")
+        check(p.reassignment.resume { p.connect() } == ScopeState.ACTIVE, "resume reconnects")
+        check(RecoveryStatusStore.current(p.db).state == RecoveryState.OK, "recovered")
+        waitUntil("connected") { p.db.currentStatus.connected }
+        "step failure + reconnect failure recorded; ReconnectFailed after a good switch; resume recovered"
+    }
+
+    val q = Device("tabletQ", "tenant-a", "loc-a1", dir).apply { enroll() }
+    val r = Device("tabletR", "tenant-a", "loc-a1", dir).apply { enroll() }
+    scenario("27 transitions of independent databases do not serialize each other") {
+        // Invariant (R12): the transition lock is per database; one device's slow enrollment never blocks another.
+        q.reassignment.begin(); r.reassignment.begin()
+        val release = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val ms = coroutineScope {
+            val slow = async {
+                q.reassignment.complete({ rid -> release.await(); q.auth.enroll(enrollmentCode("tenant-a", "loc-a2"), "tabletQ", rid) }, { q.connect() })
+            }
+            val start = System.currentTimeMillis()
+            kotlinx.coroutines.withTimeout(30_000) {
+                r.reassignment.complete({ rid -> r.auth.enroll(enrollmentCode("tenant-a", "loc-a2"), "tabletR", rid) }, { r.connect() })
+            }
+            val took = System.currentTimeMillis() - start
+            check(!slow.isCompleted, "Q still waiting on its enrollment while R finished")
+            release.complete(Unit)
+            slow.await()
+            took
+        }
+        check(listOf(q, r).all { it.scopes.current()?.locationId == "loc-a2" }, "both switched")
+        check(TransitionLocks.activeKeys() == 0, "lock registry empty afterwards (no leak)")
+        "R finished in ${ms} ms while Q held its own lock; registry drained"
+    }
+    listOf(g, h, k, m, n, p, q, r).forEach { runCatching { it.db.disconnect(); it.db.close() } }
     stub.close()
 }
 

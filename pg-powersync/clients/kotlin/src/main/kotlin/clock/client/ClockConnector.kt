@@ -43,16 +43,24 @@ class ClockConnector(
     /** Test-only fault injection (honoured by the local backend only): next upload commits but the response is lost. */
     @Volatile var loseNextResponse = false
 
+    /**
+     * Every connection and credential refresh passes the [SyncGate] (R10): first on the stored tokens, before any
+     * network refresh, then again on the refreshed tokens. A token of another tenant than the one whose data this
+     * database holds is refused ([TenantTransitionIncomplete]), so PowerSync never starts tenant-B sync over tenant-A
+     * data; the SDK keeps retrying, and the check is local only.
+     */
     override suspend fun fetchCredentials(): PowerSyncCredentials {
         credentialFetches.incrementAndGet()
+        auth.currentTokens()?.let { scopes.requireSyncAllowed(it) }
         val token = withContext(Dispatchers.IO) { auth.accessToken() }
-        auth.currentTokens()?.let { scopes.observeToken(it) }
+        auth.currentTokens()?.let { scopes.observeToken(it); scopes.requireSyncAllowed(it) }
         return PowerSyncCredentials(endpoint = powerSyncUrl, token = token)
     }
 
     override suspend fun uploadData(database: PowerSyncDatabase) {
         val batch = database.getCrudBatch(batchSize) ?: return
         uploadCalls.incrementAndGet()
+        auth.currentTokens()?.let { scopes.requireSyncAllowed(it) }   // R10: no upload with another tenant's identity
         val (uploadable, unsupported) = batch.crud.partition { it.table == "punches" && it.op == UpdateType.PUT }
         if (uploadable.isNotEmpty()) {
             val ops = uploadable.map(::toOp)

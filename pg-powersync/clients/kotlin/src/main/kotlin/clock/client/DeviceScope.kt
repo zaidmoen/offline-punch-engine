@@ -46,7 +46,36 @@ private const val SCOPE_SQL = "SELECT tenant_id, location_id, device_id, state, 
 
 private fun now() = Instant.now().toString()
 
+/** A token of another tenant may not sync or upload this database yet: its previous tenant transition is unfinished. */
+class TenantTransitionIncomplete(val persistedTenant: String, val tokenTenant: String) :
+    IOException("sync refused: database still holds tenant '$persistedTenant' data; token is for '$tokenTenant'")
+
+/**
+ * R10 invariant: never connect a new tenant identity to a database whose previous tenant transition has not safely
+ * completed. The persisted `device_scope.tenant_id` names the tenant whose data (synced rows, local-only records)
+ * the database holds. It changes to a new tenant only in [DeviceReassignment]'s activation, which runs after the
+ * cross-tenant clear (and therefore after export of device-only records). Pure, so it is unit-tested.
+ */
+object SyncGate {
+    /**
+     * @param persistedTenant tenant of the `device_scope` row, or null when the database holds no tenant data
+     *   (never enrolled, or a cross-tenant clear completed before activation).
+     */
+    fun allows(persistedTenant: String?, tokenTenant: String): Boolean = persistedTenant == null || persistedTenant == tokenTenant
+}
+
 class DeviceScopeStore(private val db: PowerSyncDatabase) {
+
+    /** Throws [TenantTransitionIncomplete] unless [tokens] may sync/upload this database ([SyncGate]). */
+    suspend fun requireSyncAllowed(tokens: Tokens) {
+        val persisted = current()?.tenantId
+        val tenant = tokens.scope.tenantId
+        if (!SyncGate.allows(persisted, tenant)) throw TenantTransitionIncomplete(persisted!!, tenant)
+    }
+
+    suspend fun syncAllowed(tokens: Tokens?): Boolean =
+        tokens == null || SyncGate.allows(current()?.tenantId, tokens.scope.tenantId)
+
 
     suspend fun current(): DeviceScope? = db.getOptional(SCOPE_SQL) {
         DeviceScope(it.getString(0)!!, it.getString(1)!!, it.getString(2), it.getString(3)!!, it.getString(4))
@@ -293,7 +322,10 @@ class DeviceReassignment(
     }
 
     private suspend fun reconnectQuietly(reconnect: suspend () -> Unit) {
-        withContext(NonCancellable) { runCatching { reconnect() } }
+        withContext(NonCancellable) {
+            // R10: a recovery path never connects a new tenant identity to an unfinished cross-tenant transition.
+            if (scopes.syncAllowed(auth.currentTokens())) runCatching { reconnect() }
+        }
     }
 
     private suspend fun clearAndActivate(old: DeviceScope) {

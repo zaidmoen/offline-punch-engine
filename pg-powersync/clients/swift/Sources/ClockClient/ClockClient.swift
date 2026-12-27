@@ -34,7 +34,7 @@ public let clockSchema = Schema(tables: [
     // Single row id='current': scope stamped on new punches + reassignment state (same as the Kotlin client).
     Table(name: "device_scope", columns: [.text("tenant_id"), .text("location_id"), .text("device_id"), .text("state"),
                                           .text("phase"), .text("observed_tenant_id"), .text("observed_location_id"),
-                                          .text("updated_at")], localOnly: true),
+                                          .text("updated_at"), .text("enroll_request_id")], localOnly: true),
 ])
 
 // MARK: - Our backend API (not PowerSync)
@@ -104,9 +104,13 @@ public actor AuthClient {
     let store: TokenStore
     public init(api: BackendApi, store: TokenStore) { self.api = api; self.store = store }
 
+    /// Retry-safe (R4): resend the SAME requestId after a lost response to recover the identity it created.
+    /// Note: actor methods interleave at `await`, so callers must not run two enrollments concurrently (audit M2);
+    /// DeviceReassignment serializes its own calls.
     @discardableResult
-    public func enroll(code: String, label: String) async throws -> Tokens {
-        let t = api.tokens(try await api.call("v1/auth/enroll", body: ["enrollment_code": code, "device_label": label]))
+    public func enroll(code: String, label: String, requestId: String = UUID().uuidString.lowercased()) async throws -> Tokens {
+        let t = api.tokens(try await api.call("v1/auth/enroll", body: ["enrollment_code": code, "device_label": label,
+                                                                        "enrollment_request_id": requestId]))
         store.save(t)
         return t
     }
@@ -301,7 +305,25 @@ public struct DeviceScopeStore: Sendable {
     }
 }
 
-/// begin() -> (drain via the SDK) -> complete(); resume() after a restart; abort() only while draining.
+/// Serializes reassignment transitions across tasks. An actor alone is not enough: actor methods interleave at
+/// every `await`, so a plain actor would let two complete() calls run their steps concurrently.
+actor TransitionLock {
+    static let shared = TransitionLock()
+    private var busy = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+    func acquire() async {
+        if !busy { busy = true; return }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+    func release() {
+        if waiters.isEmpty { busy = false } else { waiters.removeFirst().resume() }
+    }
+}
+
+/// Same state machine as clients/kotlin/.../DeviceScope.kt (docs/postgres-powersync/reassignment-state-machine.md):
+/// begin() -> (drain via the SDK) -> complete(); resume() after a restart; abort() while DRAINING or ENROLLING
+/// without new tokens. Any failure inside complete() reconnects with the identity actually stored (R1); phases advance
+/// by compare-and-set and transitions are serialized (R9); ENROLLING retries reuse a persisted request id (R4).
 /// Same tenant keeps local-only tables; another tenant requires every record without a server copy to be exported.
 public struct DeviceReassignment {
     let db: PowerSyncDatabaseProtocol
@@ -311,65 +333,98 @@ public struct DeviceReassignment {
 
     public init(db: PowerSyncDatabaseProtocol, auth: AuthClient, scopes: DeviceScopeStore) { self.db = db; self.auth = auth; self.scopes = scopes }
 
+    private func serialized<T>(_ body: () async throws -> T) async throws -> T {
+        await TransitionLock.shared.acquire()
+        do { let r = try await body(); await TransitionLock.shared.release(); return r }
+        catch { await TransitionLock.shared.release(); throw error }
+    }
+
     public func pendingUploads() async throws -> Int64 {
         try await db.get(sql: "SELECT count(*) FROM ps_crud", parameters: []) { try $0.getInt64(index: 0) }
     }
 
     public func begin() async throws {
-        _ = try await db.writeTransaction { tx in
-            guard let state = try tx.getOptional(sql: "SELECT state FROM device_scope WHERE id = 'current'", parameters: [],
-                                                 mapper: { try $0.getString(index: 0) }) else { throw ClockError.reassignmentBlocked("NOT_ENROLLED", 0) }
-            if state == ScopeState.active || state == ScopeState.scopeChanged {
-                _ = try tx.execute(sql: "UPDATE device_scope SET state = ?, phase = ?, updated_at = ? WHERE id = 'current'",
-                                   parameters: [ScopeState.switching, ScopeState.draining, nowISO()])
+        try await serialized {
+            _ = try await db.writeTransaction { tx in
+                guard let state = try tx.getOptional(sql: "SELECT state FROM device_scope WHERE id = 'current'", parameters: [],
+                                                     mapper: { try $0.getString(index: 0) }) else { throw ClockError.reassignmentBlocked("NOT_ENROLLED", 0) }
+                if state == ScopeState.active || state == ScopeState.scopeChanged {
+                    _ = try tx.execute(sql: "UPDATE device_scope SET state = ?, phase = ?, enroll_request_id = NULL, updated_at = ? WHERE id = 'current'",
+                                       parameters: [ScopeState.switching, ScopeState.draining, nowISO()])
+                }
             }
         }
     }
 
-    public func complete(obtainNewTokens: () async throws -> Tokens, reconnect: () async throws -> Void) async throws {
-        guard var s = try await scopes.current() else { throw ClockError.reassignmentBlocked("NOT_ENROLLED", 0) }
-        guard s.state == ScopeState.switching else { throw ClockError.reassignmentBlocked("NOT_STARTED", 0) }
-        if s.phase == ScopeState.draining {
-            try await requireDrained()
-            try await db.disconnect()
-            try await requireDrained()
-            try await setPhase(ScopeState.enrolling)
-            _ = try await obtainNewTokens()
-            try await setPhase(ScopeState.clearing)
-            s = try await scopes.current()!
+    /// obtainNewTokens receives the persisted enrollment request id: `{ rid in try await auth.enroll(code: c, label: l, requestId: rid) }`.
+    public func complete(obtainNewTokens: (String) async throws -> Tokens, reconnect: () async throws -> Void) async throws {
+        try await serialized {
+            guard let start = try await scopes.current() else { throw ClockError.reassignmentBlocked("NOT_ENROLLED", 0) }
+            guard start.state == ScopeState.switching else { throw ClockError.reassignmentBlocked("NOT_STARTED", 0) }
+            do {
+                let unchanged = try await !tokensChanged(start)
+                if start.phase == ScopeState.draining || (start.phase == ScopeState.enrolling && unchanged) {
+                    try await requireDrained()
+                    try await db.disconnect()
+                    try await requireDrained()
+                    let rid = try await ensureRequestId()
+                    if start.phase == ScopeState.draining { try await advance(from: ScopeState.draining, to: ScopeState.enrolling) }
+                    _ = try await obtainNewTokens(rid)
+                    guard try await tokensChanged(start) else { throw ClockError.reassignmentBlocked("ENROLLMENT_RETURNED_SAME_IDENTITY", 0) }
+                    try await advance(from: ScopeState.enrolling, to: ScopeState.clearing)
+                } else if start.phase == ScopeState.enrolling {
+                    try await advance(from: ScopeState.enrolling, to: ScopeState.clearing)
+                }
+                try await clearAndActivate(try await scopes.current() ?? start)
+            } catch {
+                try? await reconnect()      // never leave sync disconnected after a failed step
+                throw error
+            }
+            try await reconnect()
         }
-        if s.phase == ScopeState.enrolling {
-            guard try await tokensChanged(s) else { try await setPhase(ScopeState.draining); throw ClockError.reassignmentBlocked("ENROLLMENT_NOT_COMPLETED", 0) }
-            try await setPhase(ScopeState.clearing)
-        }
-        try await clearAndActivate(s)
-        try await reconnect()
     }
 
+    /// Finishes what needs no user input and ALWAYS reconnects.
     public func resume(reconnect: () async throws -> Void) async throws -> String? {
-        guard let s = try await scopes.current() else {
-            try await scopes.initializeIfMissing(await auth.currentTokens()); return try await scopes.current()?.state
+        try await serialized {
+            do {
+                if let s = try await scopes.current() {
+                    if s.state == ScopeState.switching {
+                        if s.phase == ScopeState.clearing {
+                            try await clearAndActivate(s)
+                        } else if s.phase == ScopeState.enrolling, try await tokensChanged(s) {
+                            try await advance(from: ScopeState.enrolling, to: ScopeState.clearing)
+                            try await clearAndActivate(try await scopes.current() ?? s)
+                        }
+                    }
+                } else {
+                    try await scopes.initializeIfMissing(await auth.currentTokens())
+                }
+            } catch ClockError.reassignmentBlocked {
+                // e.g. UNEXPORTED_UNPRESERVED_RECORDS: stays CLEARING; DeviceStatusReporter says what to do
+            } catch {
+                try? await reconnect(); throw error
+            }
+            try? await reconnect()
+            return try await scopes.current()?.state
         }
-        guard s.state == ScopeState.switching else { return s.state }
-        if s.phase == ScopeState.enrolling {
-            if try await tokensChanged(s) { try await setPhase(ScopeState.clearing); try await clearAndActivate(s); try await reconnect() }
-            else { try await setPhase(ScopeState.draining) }
-        } else if s.phase == ScopeState.clearing {
-            try await clearAndActivate(s); try await reconnect()
-        }
-        return try await scopes.current()?.state
     }
 
     public func abort() async throws {
-        let t = await auth.currentTokens()?.scope
-        _ = try await db.writeTransaction { tx in
-            guard let row = try tx.getOptional(sql: "SELECT tenant_id, location_id, state, phase FROM device_scope WHERE id = 'current'", parameters: [],
-                                               mapper: { c in [try c.getStringOptional(index: 0), try c.getStringOptional(index: 1),
-                                                               try c.getStringOptional(index: 2), try c.getStringOptional(index: 3)] }) else { return }
-            guard row[2] == ScopeState.switching, row[3] == ScopeState.draining else { throw ClockError.reassignmentBlocked("CANNOT_ABORT", 0) }
-            let same = t == nil || (t!.tenantId == row[0] && t!.locationId == row[1])
-            _ = try tx.execute(sql: "UPDATE device_scope SET state = ?, phase = NULL, updated_at = ? WHERE id = 'current'",
-                               parameters: [same ? ScopeState.active : ScopeState.scopeChanged, nowISO()])
+        try await serialized {
+            let t = await auth.currentTokens()?.scope
+            _ = try await db.writeTransaction { tx in
+                guard let row = try tx.getOptional(sql: "SELECT tenant_id, location_id, device_id, state, phase FROM device_scope WHERE id = 'current'",
+                                                   parameters: [], mapper: { c in
+                    [try c.getStringOptional(index: 0), try c.getStringOptional(index: 1), try c.getStringOptional(index: 2),
+                     try c.getStringOptional(index: 3), try c.getStringOptional(index: 4)] }) else { return }
+                let newIdentity = t != nil && (t!.tenantId != row[0] || t!.locationId != row[1] || t!.deviceId != row[2])
+                let abortable = row[3] == ScopeState.switching && (row[4] == ScopeState.draining || (row[4] == ScopeState.enrolling && !newIdentity))
+                guard abortable else { throw ClockError.reassignmentBlocked("CANNOT_ABORT", 0) }
+                let same = t == nil || (t!.tenantId == row[0] && t!.locationId == row[1])
+                _ = try tx.execute(sql: "UPDATE device_scope SET state = ?, phase = NULL, enroll_request_id = NULL, updated_at = ? WHERE id = 'current'",
+                                   parameters: [same ? ScopeState.active : ScopeState.scopeChanged, nowISO()])
+            }
         }
     }
 
@@ -395,8 +450,23 @@ public struct DeviceReassignment {
         if n > 0 { throw ClockError.reassignmentBlocked("PENDING_UPLOADS", n) }
     }
 
-    private func setPhase(_ phase: String) async throws {
-        _ = try await db.execute(sql: "UPDATE device_scope SET phase = ?, updated_at = ? WHERE id = 'current'", parameters: [phase, nowISO()])
+    /// Compare-and-set on the persisted phase: exactly one caller performs each step.
+    private func advance(from: String, to: String) async throws {
+        let changed = try await db.execute(sql: "UPDATE device_scope SET phase = ?, updated_at = ? WHERE id = 'current' AND state = ? AND phase = ?",
+                                           parameters: [to, nowISO(), ScopeState.switching, from])
+        if changed != 1 { throw ClockError.reassignmentBlocked("CONCURRENT_TRANSITION", 0) }
+    }
+
+    private func ensureRequestId() async throws -> String {
+        try await db.writeTransaction { tx in
+            if let existing = try tx.getOptional(sql: "SELECT enroll_request_id FROM device_scope WHERE id = 'current'", parameters: [],
+                                                 mapper: { try $0.getStringOptional(index: 0) ?? "" }), !existing.isEmpty {
+                return existing
+            }
+            let rid = UUID().uuidString.lowercased()
+            _ = try tx.execute(sql: "UPDATE device_scope SET enroll_request_id = ?, updated_at = ? WHERE id = 'current'", parameters: [rid, nowISO()])
+            return rid
+        }
     }
 
     private func tokensChanged(_ s: DeviceScopeRow) async throws -> Bool {

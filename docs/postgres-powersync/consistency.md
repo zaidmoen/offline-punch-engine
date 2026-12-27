@@ -17,9 +17,12 @@ BEGIN
   INSERT INTO processed_ops(tenant_id, op_id, device_id, request_hash) ON CONFLICT DO NOTHING RETURNING
     -> no row: already committed (or committing): wait on its row lock, then replay the stored result as DUPLICATE
        (same device + same request hash required, else REJECTED IDEMPOTENCY_KEY_REUSED)
-  employee must exist at (tenant, location) from the token        -> else REJECTED EMPLOYEE_NOT_FOUND (stored)
+  (Phase 1) devices row FOR SHARE must still grant the token scope  -> else RETRY DEVICE_SCOPE_CHANGED (nothing written)
+  (Phase 1) capture scope: other tenant -> REJECTED CAPTURE_SCOPE_FOREIGN; other location or unknown legacy scope
+            -> QUARANTINED (punch_review_queue, same tx)
+  employee must exist and be active at (tenant, location) from the token -> else QUARANTINED EMPLOYEE_NOT_FOUND / EMPLOYEE_INACTIVE
   pg_advisory_xact_lock(tenant|location|employee)                 -> serializes concurrent punches of one employee
-  punch_id must be new                                            -> else REJECTED PUNCH_ID_REUSED (stored)
+  punch_id must be new                                            -> else QUARANTINED PUNCH_ID_REUSED
   decide(): punch row, actual clock insert/update (version+1), conflict row
   outbox rows (SNS messages, dedup_key = code:clock:version | code:conflict:resolution)
   UPDATE processed_ops SET result
@@ -81,5 +84,11 @@ employee lock. It sets the missing value (`*_source = ADMIN`), marks the conflic
 is complete. Devices receive the result through PowerSync; LPM receives `ACTUAL-CLOCK-CONFLICT-001` with
 `resolution = RESOLVED`.
 
-A valid punch is never dropped: every punch row is kept with its raw `device_time`, and the rules only decide how
-it affects the actual clock.
+A valid punch is never dropped: every applied punch row is kept with its raw `device_time`, and the rules only decide
+how it affects the actual clock. Since Phase 1, a validly formed, authenticated punch that must not be applied is
+preserved server-side in `punch_review_queue` ([punch-preservation.md](punch-preservation.md)). The one exception is
+a punch captured under another tenant: it stays on the device, protected by the reassignment guard.
+
+Known limitation (audit H2, not fixed in Phase 1): a clock-out that arrives before its clock-in from another device
+gives a different result than in-order arrival. The "deterministic regardless of arrival order" claim above holds for
+the duplicate-window rules only.

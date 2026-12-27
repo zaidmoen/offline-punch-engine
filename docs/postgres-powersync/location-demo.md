@@ -63,7 +63,7 @@ employees:
 | 5a | A device connects with a **forged JWT** claiming `location_id=2`, signed with an attacker key | PowerSync answers `401 PSYNC_S2101 signature verification failed`; the device's SQLite stays empty |
 | 5b | Device A uploads a punch for carol (a location 2 employee) | API rejects `EMPLOYEE_NOT_FOUND` (scope comes from A's token); no PostgreSQL row; A's optimistic local row is reverted by PowerSync |
 | 6 | Device G (`globex`, **location `1`**) connects; insert gail into globex/1 | G holds only globex employees and A only acme, although both are location `1`. Gail reaches G only. Buckets are keyed by `["globex","1"]` vs `["acme","1"]`. |
-| 7 | **Safe location switch**: A moves from acme/1 to acme/2 | 1. Precondition: the upload queue is empty. 2. `disconnectAndClear()` leaves all synced and local-only tables at 0 rows. 3. A gets a new token with `location_id=2`. 4. After reconnecting, A holds exactly B's data and **zero** location 1 rows. |
+| 7 | **Safe location switch**: A moves from acme/1 to acme/2 | Phase 1: uses the library guard `DeviceReassignment` (begin → drain → complete). Punches are refused from `begin()`; clearing requires an empty queue; same tenant, so local-only records are **kept** (`clearLocal = false`). A gets a location-2 token and holds zero location 1 synced rows. (Demo re-run pending: NOT RUN.) |
 
 Timings in the log ("visible in its SQLite N ms after commit") are bounded by the demo's 200 ms polling interval on
 a single local machine. They show that propagation is immediate, not what production latency will be.
@@ -75,10 +75,10 @@ a single local machine. They show that propagation is immediate, not what produc
 - **Moving a row between locations works with no extra code** (3d): an `UPDATE` of the scoping column is a delete
   from one bucket and an insert into another.
 - **Location switching must clear the local database.** Two reasons:
-  1. Pending uploads made under the old location must be uploaded first, or deliberately discarded, before the new
-     token is used. The demo checks this precondition.
-  2. `disconnectAndClear()` guarantees that nothing of the old location remains, including local-only tables, which
-     sync never touches.
+  1. Pending uploads made under the old location must be uploaded first; they are never discarded. Since Phase 1
+     each punch also carries its capture scope, so an upload after a move is preserved for review, not rebooked.
+  2. The library guard clears synced data only when the queue is empty. Local-only records survive a same-tenant
+     switch; a cross-tenant switch also clears them, but only after records without a server copy were exported.
 
   This matches today's "clear local storage + subscribe new brand".
 - **Revocation window:** a revoked device keeps reading its own location until its access token expires. This is

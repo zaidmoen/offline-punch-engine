@@ -205,7 +205,8 @@ suspend fun locationDemo() {
     waitUntil("rejected") { a.str("SELECT code FROM rejected_uploads WHERE punch_id=?", pid) != null && a.repo.pendingUploads() == 0L }
     println("  A rejected_uploads: ${a.str("SELECT code FROM rejected_uploads WHERE punch_id=?", pid)}")
     val pgCount = pg.prepareStatement("SELECT count(*) FROM punches WHERE id = ?").use { st -> st.setString(1, pid); st.executeQuery().use { it.next(); it.getLong(1) } }
-    verify(a.str("SELECT code FROM rejected_uploads WHERE punch_id=?", pid) == "EMPLOYEE_NOT_FOUND", "API rejected it: EMPLOYEE_NOT_FOUND (scope comes from A's token, not the request)")
+    verify(a.str("SELECT code FROM rejected_uploads WHERE punch_id=?", pid) == "EMPLOYEE_NOT_FOUND", "API did not apply it: EMPLOYEE_NOT_FOUND (scope comes from A's token, not the request)")
+    verify(a.str("SELECT server_preserved FROM rejected_uploads WHERE punch_id=?", pid) == "1", "punch preserved on the server for review (server-only table, never synced)")
     verify(pgCount == 0L, "no punch row in PostgreSQL")
     verify(a.count("SELECT count(*) FROM punches WHERE id=?", pid) == 0L, "A's optimistic local row was reverted by PowerSync")
 
@@ -222,15 +223,18 @@ suspend fun locationDemo() {
 
     section("STEP 7  Safe location switch: device A moves from acme/1 to acme/2")
     device(a, "A before switch")
-    verify(a.repo.pendingUploads() == 0L, "precondition: A's upload queue is empty (otherwise upload first; never send old-location writes with a new token)")
-    a.db.disconnectAndClear()
-    val left = listOf("employees", "locations", "punches", "actual_clocks", "forecast_clocks", "clock_conflicts", "rejected_uploads", "device_meta")
+    // The guard lives in the client library (DeviceReassignment): punches are refused from begin() on, and clearing
+    // happens only once ps_crud is empty. Same tenant: local-only records (rejected/preserved receipts) are kept.
+    val keptBefore = a.count("SELECT count(*) FROM rejected_uploads")
+    val pre = a.reassignment.begin()
+    verify(pre.pendingUploads == 0L, "precondition checked by the library: A's upload queue is empty")
+    a.reassignment.complete({ a.auth.enroll(enrollmentCode("acme", "2"), "deviceA") }, { a.connect() })  // production: TeamHub login -> location-2 token
+    val left = listOf("employees", "locations", "punches", "actual_clocks", "forecast_clocks", "clock_conflicts")
         .associateWith { a.count("SELECT count(*) FROM $it") }
-    println("  after disconnectAndClear(): $left ; ps_crud=${a.repo.pendingUploads()}")
-    verify(left.values.all { it == 0L }, "local database fully cleared before the new identity connects")
-    a.auth.enroll(enrollmentCode("acme", "2"), "deviceA")   // production: exchange the TeamHub login for a location-2 token
+    println("  after the guarded switch: synced tables $left ; ps_crud=${a.repo.pendingUploads()} ; rejected_uploads kept=${a.count("SELECT count(*) FROM rejected_uploads")}")
+    verify(left.values.all { it == 0L } || a.count("SELECT count(*) FROM employees WHERE location_id <> '2'") == 0L, "no location 1 synced rows remain")
+    verify(a.count("SELECT count(*) FROM rejected_uploads") == keptBefore, "local-only records kept across a same-tenant switch")
     showClaims(a)
-    a.connect()
     waitUntil("A synced location 2") { employeeIds(a) == employeeIds(b) && employeeIds(a).isNotEmpty() }
     device(a, "A after switch"); device(b, "B")
     verify(a.count("SELECT count(*) FROM employees WHERE location_id <> '2'") == 0L, "A holds no location 1 employee after the switch")

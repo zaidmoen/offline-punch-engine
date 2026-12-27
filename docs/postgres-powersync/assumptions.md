@@ -17,6 +17,7 @@ not show is listed here, rather than invented in code without a label.
 | A8 | Outbound payloads keep the diagram's codes and visible fields. Fields whose derivation is not documented are sent as `null`: `clock_in_action.reason`, `time_status`, `tips`, break `category`/`payment_mode`. Identifiers (`group_id`, `brand_id`, `employee_id`, `clock_id`, `version`) are added so consumers can route. | Do not invent business values. | Consumers may need those fields filled: Q1. |
 | A9 | The POC conflict rules stand in for ActualClockConflictResolverLambda (auto-resolve vs needs-user-action). | Its rules are not documented. | The rules must be ported. The transaction, lock and constraint structure stays. |
 | A10 | Tablet punches are recorded with source `TEAM_HUB`, manager resolutions with `ADMIN`, and LPM edits with `LPM`. | `TEAM_HUB`/`ADMIN` appear in the diagram's conflict example. | Rename. |
+| A11 | **Provisional (Phase 1), needs product confirmation:** a punch for an employee who exists at the location but is inactive is preserved for review (`EMPLOYEE_INACTIVE`, `NEEDS_REVIEW`), with no clock change and no LPM event until resolved. | Business decision for the POC review | Change the classification in `clocks.py` (`EMPLOYEE_INACTIVE` branch). |
 
 ## Proposed adapters
 

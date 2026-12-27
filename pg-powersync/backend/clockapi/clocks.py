@@ -2,10 +2,15 @@
 
 Exactly-once business effect under at-least-once delivery, per op, in ONE PostgreSQL transaction:
 
+  0. re-read the authoritative device row (FOR SHARE): it must still grant the token's (tenant, location).
   1. claim the idempotency key: INSERT processed_ops ... ON CONFLICT DO NOTHING
        - a concurrent request with the same op_id blocks on the row lock, then sees the committed row and replays;
        - a retry after a lost response finds the committed row and replays the stored result (DUPLICATE).
+  1b. capture scope (C2): an op recorded under another location of this tenant, or a legacy op whose capture
+      scope cannot be established, is preserved in punch_review_queue (QUARANTINED) and never applied; an op
+      recorded under another tenant is REJECTED and nothing of it is stored here.
   2. authorize the employee against (tenant, location) taken from the verified token, never from the body.
+     Unknown or inactive employee, or a reused punch_id: preserved in punch_review_queue (C1), no attendance effect.
   3. serialize all punches of one employee at one location (transaction-scoped advisory lock).
   4. apply the domain decision: punch row, actual clock insert/update, conflict row.
   5. write outbox rows (SNS messages) in the same transaction.
@@ -27,7 +32,8 @@ from pydantic import ValidationError
 
 from .config import Settings
 from .db import Database
-from .domain import Clock, Decision, Identity, PunchOp, decide, effective_time, iso, op_hash
+from .domain import (CAPTURE_SCOPE_FOREIGN, EMPLOYEE_INACTIVE, EMPLOYEE_NOT_FOUND, PUNCH_ID_REUSED, Clock, Decision,
+                     Identity, PunchOp, decide, effective_time, iso, op_hash, scope_decision)
 from .messages import APP_SYNC_CODE, APP_SYNC_TOPIC, CONFLICT_CODE, CONFLICT_TOPIC, actual_clock_message, conflict_message
 
 RETRYABLE = (psycopg.errors.SerializationFailure, psycopg.errors.DeadlockDetected)
@@ -82,6 +88,15 @@ class ClockService:
     # ------------------------------------------------------------------ one transaction
     def _apply(self, conn: psycopg.Connection, ident: Identity, op: PunchOp, digest: str) -> dict:
         op_id, p = str(op.op_id), op.payload
+        # Authoritative device record, read-locked for the transaction: a concurrent reassignment (UPDATE devices)
+        # waits for this op, and this op never applies under a scope the record no longer grants.
+        dev = conn.execute("SELECT tenant_id, location_id, status, created_at, scope_changed_at FROM devices "
+                           "WHERE id=%s FOR SHARE", (ident.device_id,)).fetchone()
+        if (not dev or dev["status"] != "active" or dev["tenant_id"] != ident.tenant_id
+                or dev["location_id"] != ident.location_id):
+            # The token was valid at verify() but the record changed since. Write nothing; the next request gets
+            # 401 and the client refreshes into the new scope, where capture metadata decides the outcome.
+            return {"op_id": op_id, "status": "RETRY", "code": "DEVICE_SCOPE_CHANGED"}
         claimed = conn.execute(
             "INSERT INTO processed_ops(tenant_id, op_id, device_id, request_hash) VALUES (%s,%s,%s,%s) "
             "ON CONFLICT DO NOTHING RETURNING op_id", (ident.tenant_id, op_id, ident.device_id, digest)).fetchone()
@@ -95,16 +110,28 @@ class ClockService:
                          (Jsonb(result), ident.tenant_id, op_id))
             return result
 
+        received = self.now()
+        # C2: capture scope (client data) can only keep an op from being applied, never widen the token's scope.
+        scope = scope_decision(op.capture, ident.tenant_id, ident.location_id, dev["created_at"],
+                               dev["scope_changed_at"], p.device_time, self.s.legacy_capture_policy,
+                               self.s.max_skew_seconds)
+        if scope == CAPTURE_SCOPE_FOREIGN:  # nothing of the other tenant is stored or looked up
+            return finish({"op_id": op_id, "status": "REJECTED", "code": CAPTURE_SCOPE_FOREIGN, "stored_for_review": False})
+        if scope:  # SCOPE_MISMATCH / CAPTURE_SCOPE_UNKNOWN: preserved, no employee lookup, no attendance effect
+            return finish(self._quarantine(conn, ident, op, scope, received))
+
         emp = conn.execute("SELECT * FROM employees WHERE tenant_id=%s AND location_id=%s AND employee_id=%s",
                            (ident.tenant_id, ident.location_id, p.employee_id)).fetchone()
-        if not emp or emp["status"] != "active":  # same code for another tenant's employee and an unknown one
-            return finish({"op_id": op_id, "status": "REJECTED", "code": "EMPLOYEE_NOT_FOUND"})
+        if not emp:  # same code for another tenant's employee and an unknown one: no existence oracle
+            return finish(self._quarantine(conn, ident, op, EMPLOYEE_NOT_FOUND, received))
+        if emp["status"] != "active":  # provisional POC policy: preserved for review, no clock change, no event
+            return finish(self._quarantine(conn, ident, op, EMPLOYEE_INACTIVE, received))
         conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
                      (f"{ident.tenant_id}|{ident.location_id}|{p.employee_id}",))
         if conn.execute("SELECT 1 FROM punches WHERE id=%s", (str(p.punch_id),)).fetchone():
-            return finish({"op_id": op_id, "status": "REJECTED", "code": "PUNCH_ID_REUSED"})
+            return finish(self._quarantine(conn, ident, op, PUNCH_ID_REUSED, received))
 
-        now = self.now()
+        now = received
         eff, flags = effective_time(p, now, self.s.max_skew_seconds, self.s.late_sync_seconds)
         clocks = self._clocks(conn, ident, p.employee_id, eff)
         d = decide(p.punch_type, eff, clocks, self.window)
@@ -131,7 +158,30 @@ class ClockService:
         stored = dict(prev["result"])
         if stored["status"] == "ACCEPTED":
             stored["status"] = "DUPLICATE"  # same committed effect, reported again
+        elif stored["status"] == "QUARANTINED":
+            stored["replayed"] = True       # same review record (same review_id); nothing new was written
         return stored
+
+    def _quarantine(self, conn, ident: Identity, op: PunchOp, reason: str, received: datetime) -> dict:
+        """C1: durably preserve a validly formed, authenticated op that must not change attendance. Same
+        transaction as the processed_ops claim, so the record and the idempotency result commit or roll back
+        together. No clock, punch, conflict or outbox row is written."""
+        op_id, p, c = str(op.op_id), op.payload, op.capture
+        review_id = str(uuid.uuid4())
+        row = conn.execute(
+            "INSERT INTO punch_review_queue(id, tenant_id, device_id, upload_location_id, capture_tenant_id, "
+            "capture_location_id, capture_device_id, op_id, punch_id, employee_ref, punch_type, device_seq, "
+            "device_time, received_at, reason, payload) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) "
+            "ON CONFLICT (tenant_id, op_id) DO NOTHING RETURNING id",
+            (review_id, ident.tenant_id, ident.device_id, ident.location_id, c.tenant_id if c else None,
+             c.location_id if c else None, c.device_id if c else None, op_id, str(p.punch_id), p.employee_id,
+             p.punch_type, op.seq, p.device_time, received, reason, Jsonb(op.model_dump(mode="json")))).fetchone()
+        if row is None:  # unreachable while processed_ops claims the op first; never create a second record
+            review_id = conn.execute("SELECT id FROM punch_review_queue WHERE tenant_id=%s AND op_id=%s",
+                                     (ident.tenant_id, op_id)).fetchone()["id"]
+        return {"op_id": op_id, "status": "QUARANTINED", "code": reason, "stored_for_review": True,
+                "review_id": review_id, "punch_id": str(p.punch_id), "review_status": "NEEDS_REVIEW",
+                "received_at": iso(received), "server_time": iso(received)}
 
     def _clocks(self, conn, ident: Identity, employee: str, t: datetime) -> list[Clock]:
         rows = conn.execute(

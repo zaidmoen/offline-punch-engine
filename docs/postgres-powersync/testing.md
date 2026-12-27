@@ -88,3 +88,11 @@ Also covered:
   `LATE_SYNC` rule is unit-tested, and the largest batch was 12 punches. No load or soak test was run.
 - **WAL retention while PowerSync is down for a long time:** not tested.
 - **Latency figures** are from a single Windows host with Docker Desktop. They are not production numbers.
+
+## Phase 1 (C1/C2): tests written, NOT RUN
+
+Added on branch `feat/punch-preservation-and-scope-integrity` and **not executed**; nothing above covers them:
+`backend/tests/test_punch_preservation.py`, `backend/tests/test_api_contract.py`, the Phase 1 block in
+`backend/tests/test_domain.py`, the e2e test `test_quarantined_punch_is_stored_server_side_and_never_streamed`, and
+Kotlin scenarios 13–19 (`reassign-crash` / `reassign-resume` added to `scripts/kotlin.ps1`). Coverage matrix:
+[punch-preservation.md](punch-preservation.md).

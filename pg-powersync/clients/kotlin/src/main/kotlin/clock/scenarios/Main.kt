@@ -3,7 +3,12 @@ package clock.scenarios
 import clock.client.AuthClient
 import clock.client.BackendApi
 import clock.client.ClockConnector
+import clock.client.DeviceReassignment
+import clock.client.DeviceScopeStore
 import clock.client.FileTokenStore
+import clock.client.PunchRefused
+import clock.client.ReassignmentBlocked
+import clock.client.ScopeState
 import clock.client.PunchRepository
 import clock.client.clockSchema
 import com.powersync.DatabaseDriverFactory
@@ -25,6 +30,10 @@ import kotlin.system.exitProcess
  *   clock-client all                    in-process scenarios
  *   clock-client restart-write <dir>    phase 1 of the restart test: punch offline, then halt the JVM abruptly
  *   clock-client restart-sync <dir>     phase 2: new process opens the same files and syncs
+ *   clock-client reassign-crash <dir>   phase 1 of the reassignment restart test: begin(), then halt mid-switch
+ *   clock-client reassign-resume <dir>  phase 2: new process resumes the reassignment
+ *
+ * Scenarios 13-19 (Phase 1: punch preservation and capture scope) are NOT RUN: written, not yet executed.
  *
  * Prints PASS / FAIL / SKIP / OBSERVED per scenario; exit code 1 if anything FAILED.
  */
@@ -41,12 +50,17 @@ class Device(val name: String, val tenant: String, val location: String, dir: Fi
     val api = BackendApi(apiProxy.url)
     val auth = AuthClient(api, FileTokenStore(File(dir, "$name-tokens.json")))
     val db = PowerSyncDatabase(factory = DatabaseDriverFactory(), schema = clockSchema, dbFilename = "$name.db", dbDirectory = dir.absolutePath)
-    val connector = ClockConnector(psProxy.url, api, auth)
+    val scopes = DeviceScopeStore(db)
+    val connector = ClockConnector(psProxy.url, api, auth, scopes)
     val repo = PunchRepository(db)
+    val reassignment = DeviceReassignment(db, auth, scopes)
     var network: Boolean = true
         set(v) { field = v; apiProxy.online = v; psProxy.online = v }
 
-    fun enroll() { if (!auth.isEnrolled()) auth.enroll(enrollmentCode(tenant, location), name) }
+    suspend fun enroll() {
+        if (!auth.isEnrolled()) auth.enroll(enrollmentCode(tenant, location), name)
+        scopes.initializeIfMissing(auth.currentTokens())   // app start: adopt the token's scope for new punches
+    }
     suspend fun connect() = db.connect(connector)
     suspend fun count(sql: String, vararg args: Any?): Long = db.get(sql, args.toList()) { it.getLong(0)!! }
     suspend fun str(sql: String, vararg args: Any?): String? = db.getOptional(sql, args.toList()) { Box(it.getString(0)) }?.v
@@ -69,6 +83,25 @@ fun upsertEmployee(employee: String, brand: String) = adminCall("POST", "/v1/int
     JSONObject().put("message_id", "emp-$employee-$brand").put("body", JSONObject().put("code", "EMPLOYEE-UPSERT")
         .put("data", JSONObject().put("user_id", "u-$employee").put("employee_id", employee)
             .put("entries", org.json.JSONArray().put(JSONObject().put("brand_id", brand))))))
+
+fun setEmployeeStatus(employee: String, brand: String, status: String) = adminCall("POST", "/v1/internal/offline-clock-sync",
+    JSONObject().put("message_id", "emp-$employee-$brand-$status-${UUID.randomUUID()}").put("body", JSONObject().put("code", "EMPLOYEE-UPSERT")
+        .put("data", JSONObject().put("user_id", "u-$employee").put("employee_id", employee)
+            .put("entries", org.json.JSONArray().put(JSONObject().put("brand_id", brand).put("status", status))))))
+
+/** Review records (server-only table) for this tenant, by op_id. */
+fun reviewReason(tenant: String, opId: String): String? {
+    val list = adminCall("GET", "/v1/admin/tenants/$tenant/punch-reviews?limit=500").getJSONArray("reviews")
+    return (0 until list.length()).map { list.getJSONObject(it) }.firstOrNull { it.optString("op_id") == opId }?.optString("reason")
+}
+
+/** Direct SQL for server-side changes the API does not expose (moving a device record). Synthetic local stack only. */
+private val PG_URL_MAIN: String = System.getenv("PG_URL") ?: "jdbc:postgresql://postgres:5432/clock"
+fun pgExec(sql: String, vararg args: Any?) = java.sql.DriverManager.getConnection(PG_URL_MAIN, "clock", "clock-local-only").use { c ->
+    c.prepareStatement(sql).use { st -> args.forEachIndexed { i, v -> st.setObject(i + 1, v) }; st.executeUpdate() }
+}
+
+suspend fun Device.opIdOf(punchId: String): String? = str("SELECT op_id FROM rejected_uploads WHERE punch_id=?", punchId)
 
 fun ts(s: String?): Instant? = s?.let { Instant.parse(it.replace(' ', 'T').let { v -> if (v.endsWith("Z") || v.contains('+')) v else v + "Z" }) }
 
@@ -103,6 +136,8 @@ fun main(args: Array<String>): Unit = runBlocking<Unit> {
     when (args.firstOrNull()) {
         "restart-write" -> restartWrite(File(args[1]))
         "restart-sync" -> restartSync(File(args[1]))
+        "reassign-crash" -> reassignCrash(File(args[1]))
+        "reassign-resume" -> reassignResume(File(args[1]))
         "location-demo" -> { locationDemo(); return@runBlocking }
         else -> all()
     }
@@ -280,8 +315,155 @@ suspend fun all() {
         "OBSERVED: upload while PowerSync unreachable=${uploaded}; converged ${ms} ms after it returned; no loss, no duplicate"
     }
 
+    phaseOneScenarios(dir, a, e)
+
     listOf(a, b, other).forEach { runCatching { it.db.disconnect(); it.db.close() } }
     dir.deleteRecursively()
+}
+
+/** Phase 1 (C1 punch preservation, C2 capture scope). NOT RUN: written, not yet executed. */
+suspend fun phaseOneScenarios(dir: File, a: Device, e: List<String>) {
+    scenario("13 capture scope stamped with the punch and accepted in the same scope") {
+        // Invariant: the local row and its queued op carry the scope it was recorded under; same scope => applied.
+        val id = a.repo.punch(e[0], "BREAK_END")
+        check(a.str("SELECT capture_tenant_id || '/' || capture_location_id || '/' || capture_device_id FROM punches WHERE id=?", id) ==
+            "tenant-a/loc-a1/${a.deviceId()}", "capture scope stamped atomically with the punch")
+        waitUntil("accepted") { a.repo.pendingUploads() == 0L && a.str("SELECT outcome FROM punches WHERE id=?", id) != null }
+        check(serverPunches("tenant-a", listOf(id)) == 1, "applied once in its capture scope")
+        "capture tenant-a/loc-a1 stamped locally, sent, applied"
+    }
+
+    scenario("14 employee deactivated while an offline CLOCK_OUT is queued -> preserved for review") {
+        // Invariant: the punch is durably on the server (review queue), not attendance; the OPEN clock is untouched.
+        val emp = "k${RUN}d"; upsertEmployee(emp, "loc-a1")
+        waitUntil("employee synced") { a.count("SELECT count(*) FROM employees WHERE employee_id=?", emp) == 1L }
+        val cin = a.repo.punch(emp, "CLOCK_IN")
+        waitUntil("clock-in applied") { a.str("SELECT outcome FROM punches WHERE id=?", cin) != null }
+        a.network = false
+        val out = a.repo.punch(emp, "CLOCK_OUT")
+        setEmployeeStatus(emp, "loc-a1", "inactive")
+        a.network = true
+        waitUntil("quarantined and dequeued") {
+            a.repo.pendingUploads() == 0L && a.str("SELECT code || ':' || server_preserved FROM rejected_uploads WHERE punch_id=?", out) == "EMPLOYEE_INACTIVE:1"
+        }
+        check(reviewReason("tenant-a", a.opIdOf(out)!!) == "EMPLOYEE_INACTIVE", "server review record exists")
+        check(serverPunches("tenant-a", listOf(out)) == 0, "no attendance punch row")
+        waitUntil("clock still OPEN on device") { a.str("SELECT status FROM actual_clocks WHERE employee_id=?", emp) == "OPEN" }
+        "CLOCK_OUT preserved as EMPLOYEE_INACTIVE (server review + local receipt); clock left OPEN"
+    }
+
+    scenario("15 legacy queued punch without capture metadata (pre-upgrade queue) on a never-moved device") {
+        // Invariant: an op queued by an older client is still applied when the device record has one scope for life.
+        val id = UUID.randomUUID().toString()
+        a.db.writeTransaction { tx ->
+            tx.execute("INSERT INTO punches(id, op_id, device_seq, employee_id, punch_type, device_time) VALUES(?,?,?,?,?,?)",
+                listOf(id, UUID.randomUUID().toString(), 900_000L, e[1], "BREAK_START", Instant.now().toString()))
+        }
+        waitUntil("legacy op drained") { a.repo.pendingUploads() == 0L && a.str("SELECT outcome FROM punches WHERE id=?", id) != null }
+        check(serverPunches("tenant-a", listOf(id)) == 1, "legacy op applied once")
+        "legacy op (no capture) applied under the stable_device policy"
+    }
+
+    val c = Device("tabletC", "tenant-a", "loc-a1", dir).apply { enroll() }
+    scenario("16 reassignment blocked by pending uploads; punches refused while switching; same-tenant switch keeps local records") {
+        // Invariant: nothing is cleared while ps_crud is non-empty, and no punch can be recorded mid-switch.
+        c.connect()
+        waitUntil("C synced") { c.db.currentStatus.hasSynced == true }
+        val oldDevice = c.deviceId()
+        c.network = false
+        val queued = c.repo.punch(e[2], "BREAK_START")
+        val before = c.reassignment.begin()
+        check(before.pendingUploads == 1L, "pending upload visible")
+        check(runCatching { c.reassignment.complete({ error("must not enroll") }, { }) }.exceptionOrNull()
+            .let { it is ReassignmentBlocked && it.reason == "PENDING_UPLOADS" }, "complete() refused while pending")
+        check(runCatching { c.repo.punch(e[2], "BREAK_END") }.exceptionOrNull() is PunchRefused, "punch refused while switching")
+        c.db.writeTransaction { tx ->  // a historical (pre-upgrade) local rejection with no server copy
+            tx.execute("INSERT INTO rejected_uploads(id, punch_id, op_id, code, payload) VALUES('legacy-c', 'p-legacy', 'o-legacy', 'EMPLOYEE_NOT_FOUND', '{}')")
+        }
+        c.network = true
+        waitUntil("drained") { c.repo.pendingUploads() == 0L }
+        c.reassignment.complete({ c.auth.enroll(enrollmentCode("tenant-a", "loc-a2"), "tabletC") }, { c.connect() })
+        check(c.scopes.current()?.let { it.state == ScopeState.ACTIVE && it.locationId == "loc-a2" } == true, "new scope active")
+        check(c.count("SELECT count(*) FROM rejected_uploads WHERE id='legacy-c'") == 1L, "historical local record kept (same tenant)")
+        waitUntil("only loc-a2 data") { c.count("SELECT count(*) FROM employees WHERE location_id <> 'loc-a2'") == 0L && c.count("SELECT count(*) FROM employees") > 0L }
+        val row = adminCall("GET", "/v1/admin/tenants/tenant-a/punches?ids=$queued").getJSONArray("punches").getJSONObject(0)
+        check(row.getString("device_id") == oldDevice, "queued punch committed under the OLD identity and scope before the switch")
+        val fresh = c.repo.punch(e[2], "BREAK_END")
+        check(c.str("SELECT capture_location_id FROM punches WHERE id=?", fresh) == "loc-a2", "new punches stamped with the new scope")
+        "blocked while pending; refused mid-switch; old punch committed at loc-a1; legacy local record kept; now loc-a2"
+    }
+
+    val d = Device("tabletD", "tenant-a", "loc-a1", dir).apply { enroll() }
+    scenario("17 server-side reassignment discovered by token refresh; employee in both locations not rebooked") {
+        // Invariant: a punch recorded at loc-a1 is never applied at loc-a2, even though e101 exists in both.
+        d.connect()
+        waitUntil("D synced") { d.db.currentStatus.hasSynced == true }
+        d.network = false
+        val p = d.repo.punch("e101", "CLOCK_IN")
+        pgExec("UPDATE devices SET location_id='loc-a2' WHERE id=?", d.deviceId())   // trigger stamps scope_changed_at
+        d.network = true
+        waitUntil("preserved as SCOPE_MISMATCH") {
+            d.repo.pendingUploads() == 0L && d.str("SELECT code || ':' || server_preserved FROM rejected_uploads WHERE punch_id=?", p) == "SCOPE_MISMATCH:1"
+        }
+        check(serverPunches("tenant-a", listOf(p)) == 0, "no punch row at either location")
+        check(d.scopes.current()?.state == ScopeState.SCOPE_CHANGED, "device stopped stamping the old scope")
+        check(runCatching { d.repo.punch("e101", "CLOCK_OUT") }.exceptionOrNull() is PunchRefused, "punch refused until reassignment completes")
+        d.reassignment.begin()
+        d.reassignment.complete({ d.auth.currentTokens()!! }, { d.connect() })
+        check(d.scopes.current()?.locationId == "loc-a2", "loc-a2 active after the guarded switch")
+        "e101 punch from loc-a1 preserved (SCOPE_MISMATCH), not booked at loc-a2; guarded switch completed"
+    }
+
+    val f = Device("tabletF", "tenant-a", "loc-a1", dir).apply { enroll() }
+    scenario("18 cross-tenant reassignment blocked until records without a server copy are exported") {
+        // Invariant: a record that may be the only copy is never wiped; no tenant-a data stays on a tenant-b device.
+        f.connect()
+        waitUntil("F synced") { f.db.currentStatus.hasSynced == true }
+        f.db.writeTransaction { tx ->
+            tx.execute("INSERT INTO rejected_uploads(id, punch_id, op_id, code, payload) VALUES('legacy-f', 'p-f', 'o-f', 'INVALID_OP', '{}')")
+        }
+        f.reassignment.begin()
+        val blocked = runCatching { f.reassignment.complete({ f.auth.enroll(enrollmentCode("tenant-b", "loc-b1"), "tabletF") }, { f.connect() }) }.exceptionOrNull()
+        check(blocked is ReassignmentBlocked && blocked.reason == "UNEXPORTED_UNPRESERVED_RECORDS", "blocked before clearing ($blocked)")
+        check(f.count("SELECT count(*) FROM rejected_uploads WHERE id='legacy-f'") == 1L, "record still on device")
+        val exported = f.reassignment.exportUnpreserved()
+        check(exported.length() == 1, "export contains the record")
+        f.reassignment.markExported(listOf("legacy-f"))
+        f.reassignment.complete({ error("tokens already stored; must not enroll again") }, { f.connect() })
+        check(f.scopes.current()?.tenantId == "tenant-b", "tenant-b active")
+        check(f.count("SELECT count(*) FROM rejected_uploads") == 0L, "no tenant-a records left after export + full clear")
+        "blocked until export; then full clear and tenant-b scope"
+    }
+    listOf(c, d, f).forEach { runCatching { it.db.disconnect(); it.db.close() } }
+}
+
+suspend fun reassignCrash(dir: File) {
+    dir.mkdirs()
+    val d = Device("reassign", "tenant-a", "loc-a1", dir).apply { enroll() }
+    val id = d.repo.punch("e100", "BREAK_START")            // never connected: queued
+    d.reassignment.begin()                                  // SWITCHING/DRAINING persisted
+    File(dir, "ids.txt").writeText(id)
+    println("PASS: reassignment restart phase 1 — punch queued, reassignment begun; halting JVM")
+    Runtime.getRuntime().halt(0)
+}
+
+suspend fun reassignResume(dir: File) {
+    val id = File(dir, "ids.txt").readText()
+    val d = Device("reassign", "tenant-a", "loc-a1", dir)
+    scenario("19 application restart during reassignment (new process)") {
+        // Invariant: the switching state, the queued punch and the punch block all survive a crash.
+        check(d.scopes.current()?.state == ScopeState.SWITCHING, "still switching after restart")
+        check(d.repo.pendingUploads() == 1L, "queued punch survived")
+        check(runCatching { d.repo.punch("e100", "BREAK_END") }.exceptionOrNull() is PunchRefused, "punch still refused")
+        check(d.reassignment.resume { d.connect() } == ScopeState.SWITCHING, "resume keeps DRAINING until drained")
+        d.connect()
+        waitUntil("drained after restart") { d.repo.pendingUploads() == 0L }
+        check(serverPunches("tenant-a", listOf(id)) == 1, "queued punch committed in its capture scope")
+        d.reassignment.complete({ d.auth.enroll(enrollmentCode("tenant-a", "loc-a2"), "reassign") }, { d.connect() })
+        check(d.scopes.current()?.locationId == "loc-a2", "switch completed after restart")
+        "state + queue survived halt(0); drained, then switched to loc-a2"
+    }
+    runCatching { d.db.disconnect(); d.db.close() }
 }
 
 suspend fun restartWrite(dir: File) {

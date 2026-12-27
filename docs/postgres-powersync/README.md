@@ -16,6 +16,7 @@ There is no DynamoDB-to-PostgreSQL projection and no CDC worker.
 | [Assumptions and open questions](assumptions.md) | What the diagram does not document, and the adapters proposed for it |
 | [Location sync demo](location-demo.md) | Two SDK devices: location scoping, moves, offline catch-up, forged token, same location_id in two tenants, safe location switch |
 | [Testing](testing.md) | Scenario-to-test matrix and the raw logs in [evidence/](evidence) |
+| [Phase 1: punch preservation and capture scope](punch-preservation.md) | C1/C2 design, migration, API, compatibility, rollback, reviewer checklist (NOT RUN) |
 | [Setup and demo](../../pg-powersync/README.md) | Local setup and Windows PowerShell commands |
 | [Recommendation](recommendation.md) | Concise engineering recommendation |
 

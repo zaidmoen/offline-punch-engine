@@ -69,18 +69,46 @@ def auth(settings, db, keys) -> AuthService:
     return AuthService(settings, db, keys)
 
 
-def device(db, tenant="tenant-a", location="loc-a1") -> Identity:
-    """Registers a device row directly (auth flow is tested separately) and returns its server identity."""
+def device(db, tenant="tenant-a", location="loc-a1", enrolled_days_ago: int = 7) -> Identity:
+    """Registers a device row directly (auth flow is tested separately) and returns its server identity.
+    Enrolled a week ago by default, like a real tablet, so ops recorded earlier today are not "older than the
+    device identity" (that restrictive check applies to legacy ops, see domain.scope_decision)."""
     dev = "dev_" + uuid.uuid4().hex[:12]
     with db.connection() as conn:
-        conn.execute("INSERT INTO devices(id, tenant_id, location_id, label) VALUES (%s,%s,%s,'test')", (dev, tenant, location))
+        conn.execute("INSERT INTO devices(id, tenant_id, location_id, label, created_at) "
+                     "VALUES (%s,%s,%s,'test', now() - make_interval(days => %s))", (dev, tenant, location, enrolled_days_ago))
     return Identity(tenant, location, dev, uuid.uuid4().hex[:24])
 
 
-def punch(seq: int, employee: str = "e100", kind: str = "CLOCK_IN", at: datetime | None = None, **extra) -> dict:
-    return {"op_id": str(uuid.uuid4()), "seq": seq,
-            "payload": {"punch_id": str(uuid.uuid4()), "employee_id": employee, "punch_type": kind,
-                        "device_time": (at or datetime.now(timezone.utc)).isoformat(), **extra}}
+def move_device(db, ident: Identity, location: str, tenant: str | None = None) -> Identity:
+    """Server-side reassignment of the device RECORD (the trigger stamps scope_changed_at). Returns the identity a
+    refreshed token would carry."""
+    with db.connection() as conn:
+        conn.execute("UPDATE devices SET location_id=%s, tenant_id=coalesce(%s, tenant_id) WHERE id=%s",
+                     (location, tenant, ident.device_id))
+    return Identity(tenant or ident.tenant_id, location, ident.device_id, ident.session_id)
+
+
+def capture(ident: Identity, location: str | None = None, tenant: str | None = None) -> dict:
+    """Capture scope as a protocol-2 client stamps it at punch time."""
+    return {"tenant_id": tenant or ident.tenant_id, "location_id": location or ident.location_id, "device_id": ident.device_id}
+
+
+def punch(seq: int, employee: str = "e100", kind: str = "CLOCK_IN", at: datetime | None = None,
+          capture: dict | None = None, **extra) -> dict:
+    """An upload op. Without `capture` it is a legacy (protocol-1) op, exactly as older clients queue it."""
+    op = {"op_id": str(uuid.uuid4()), "seq": seq,
+          "payload": {"punch_id": str(uuid.uuid4()), "employee_id": employee, "punch_type": kind,
+                      "device_time": (at or datetime.now(timezone.utc)).isoformat(), **extra}}
+    if capture is not None:
+        op["capture"] = capture
+    return op
+
+
+def set_employee_status(db, employee: str, status: str, tenant="tenant-a", location="loc-a1") -> None:
+    with db.connection() as conn:
+        conn.execute("UPDATE employees SET status=%s WHERE tenant_id=%s AND location_id=%s AND employee_id=%s",
+                     (status, tenant, location, employee))
 
 
 def rows(db, sql: str, *params):

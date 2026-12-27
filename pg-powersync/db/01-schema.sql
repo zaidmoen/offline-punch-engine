@@ -173,3 +173,54 @@ CREATE TABLE IF NOT EXISTS device_sessions (                 -- [server-only] ro
   revoked        boolean NOT NULL DEFAULT false,
   revoked_reason text
 );
+
+-- ------------------------------------------------------------------ Phase 1 (C1/C2): additive and idempotent
+-- Re-applied on every start by `clockapi.cli seed` (apply_schema), so existing databases upgrade in place.
+-- Nothing below drops, rewrites or deletes existing data.
+
+-- C2: the authoritative record of a device's scope history. Any change of tenant_id/location_id stamps
+-- scope_changed_at, whoever performs the UPDATE (API, admin SQL, future adapter). Used to decide whether a legacy
+-- op (no capture metadata) can still be attributed to the device's current scope.
+ALTER TABLE devices ADD COLUMN IF NOT EXISTS scope_changed_at timestamptz;
+
+CREATE OR REPLACE FUNCTION devices_track_scope_change() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF NEW.tenant_id IS DISTINCT FROM OLD.tenant_id OR NEW.location_id IS DISTINCT FROM OLD.location_id THEN
+    NEW.scope_changed_at := now();
+  END IF;
+  RETURN NEW;
+END $$;
+CREATE OR REPLACE TRIGGER devices_scope_change BEFORE UPDATE ON devices
+  FOR EACH ROW EXECUTE FUNCTION devices_track_scope_change();
+
+-- C1: validly formed, authenticated punch ops that must NOT change attendance. [server-only]
+-- Not in the `powersync` publication and not granted to powersync_role (02-powersync.sql lists tables explicitly),
+-- so review records never reach devices. Written in the same transaction as processed_ops.
+CREATE TABLE IF NOT EXISTS punch_review_queue (
+  id                   text PRIMARY KEY,
+  tenant_id            text NOT NULL,                        -- authenticated tenant (JWT + devices row)
+  device_id            text NOT NULL REFERENCES devices (id),-- authenticated device
+  upload_location_id   text NOT NULL,                        -- authenticated location at upload time
+  capture_tenant_id    text,                                 -- client-reported capture scope; NULL = legacy op
+  capture_location_id  text,                                 --   (data only: never used to authorize)
+  capture_device_id    text,
+  op_id                text NOT NULL,
+  punch_id             text NOT NULL,                        -- not unique here: PUNCH_ID_REUSED records repeat it
+  employee_ref         text NOT NULL,                        -- as submitted; may match no employee
+  punch_type           text NOT NULL,
+  device_seq           bigint NOT NULL,
+  device_time          timestamptz NOT NULL,                 -- raw device observation, never rewritten
+  received_at          timestamptz NOT NULL,                 -- server receipt time
+  reason               text NOT NULL CHECK (reason IN ('EMPLOYEE_INACTIVE', 'EMPLOYEE_NOT_FOUND', 'SCOPE_MISMATCH',
+                                                       'CAPTURE_SCOPE_UNKNOWN', 'PUNCH_ID_REUSED')),
+  review_status        text NOT NULL DEFAULT 'NEEDS_REVIEW' CHECK (review_status IN ('NEEDS_REVIEW', 'RESOLVED', 'DISMISSED')),
+  payload              jsonb NOT NULL,                       -- the validated op exactly as hashed; no credentials
+  resolved_at          timestamptz,
+  resolution_note      text,
+  UNIQUE (tenant_id, op_id),                                 -- one record per op, retries never add a second
+  -- Another tenant's capture data is never stored under this tenant (those ops are rejected, see clocks.py).
+  CHECK (capture_tenant_id IS NULL OR capture_tenant_id = tenant_id),
+  FOREIGN KEY (tenant_id, upload_location_id) REFERENCES locations (tenant_id, id)
+);
+CREATE INDEX IF NOT EXISTS punch_review_queue_open
+  ON punch_review_queue (tenant_id, received_at) WHERE review_status = 'NEEDS_REVIEW';

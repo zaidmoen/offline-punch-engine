@@ -85,3 +85,43 @@ def test_effective_time_rules():
     assert eff == now - timedelta(minutes=10) and flags == ["CLOCK_SKEW_CORRECTED"]
     _, flags = effective_time(p(now - timedelta(days=4)), now, 300, 72 * 3600)
     assert flags == ["LATE_SYNC"]
+
+
+# ------------------------------------------------------------------------------------------- Phase 1 (NOT RUN)
+from clockapi.domain import (CAPTURE_SCOPE_FOREIGN, CAPTURE_SCOPE_UNKNOWN, SCOPE_MISMATCH, CaptureContext,  # noqa: E402
+                             PunchOp, canonical_hash, op_hash, scope_decision)
+
+LEGACY_WIRE = {"op_id": "6f1c1b0e-0000-4000-8000-000000000001", "seq": 1,
+               "payload": {"punch_id": "6f1c1b0e-0000-4000-8000-000000000002", "employee_id": "e1",
+                           "punch_type": "CLOCK_IN", "device_time": "2026-12-16T09:00:00Z"}}
+
+
+def test_legacy_op_hash_is_unchanged_by_phase_1():
+    """Invariant: processed_ops.request_hash of ops stored before Phase 1 still matches on retry. The expected value
+    is the pre-Phase-1 serialization written out by hand (no `capture` key; clock_offset_ms null)."""
+    pre_phase_1 = {"op_id": LEGACY_WIRE["op_id"], "seq": 1,
+                   "payload": {**LEGACY_WIRE["payload"], "clock_offset_ms": None}}
+    assert op_hash(PunchOp.model_validate(LEGACY_WIRE)) == canonical_hash(pre_phase_1)
+
+
+def test_capture_changes_the_hash_so_it_cannot_be_swapped_under_one_op_id():
+    """Invariant: capture metadata is part of the idempotency fingerprint (same op_id + other capture => reuse)."""
+    a = PunchOp.model_validate({**LEGACY_WIRE, "capture": {"tenant_id": "t", "location_id": "l1"}})
+    b = PunchOp.model_validate({**LEGACY_WIRE, "capture": {"tenant_id": "t", "location_id": "l2"}})
+    assert len({op_hash(a), op_hash(b), op_hash(PunchOp.model_validate(LEGACY_WIRE))}) == 3
+
+
+def test_scope_decision_never_widens_scope():
+    """Invariant: client-supplied capture can only prevent application; the authenticated scope is the only one
+    an op is ever applied in."""
+    created, now = T0 - timedelta(days=7), T0
+    cap = lambda t, l: CaptureContext(tenant_id=t, location_id=l)
+    d = lambda c, changed=None, at=now, policy="stable_device": scope_decision(c, "ta", "l1", created, changed, at, policy, 300)
+    assert d(cap("ta", "l1")) is None
+    assert d(cap("ta", "l2")) == SCOPE_MISMATCH
+    assert d(cap("tb", "l1")) == CAPTURE_SCOPE_FOREIGN                     # same location id, other tenant
+    assert d(None) is None                                                  # legacy, device never moved
+    assert d(None, changed=now - timedelta(hours=1)) == CAPTURE_SCOPE_UNKNOWN
+    assert d(None, at=created - timedelta(days=1)) == CAPTURE_SCOPE_UNKNOWN # older than the device identity
+    assert d(None, policy="quarantine") == CAPTURE_SCOPE_UNKNOWN
+    assert d(cap("ta", "l1"), changed=now - timedelta(hours=1)) is None     # stamped capture decides, not history

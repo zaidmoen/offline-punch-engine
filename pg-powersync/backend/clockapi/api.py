@@ -4,10 +4,16 @@ by the existing Offline Clock Sync consumer (inbound adapter), and by admin tool
 Write-result statuses (per op):
   ACCEPTED       committed now (exactly-once business effect)
   DUPLICATE      committed earlier (retry after lost response / concurrent duplicate); same stored result
-  REJECTED       permanent: never retry (validation, authorization, idempotency-key reuse)
+  QUARANTINED    committed now (or earlier: "replayed": true) as a review record, NOT as attendance: the punch is
+                 durably preserved in punch_review_queue (code = reason, review_id). Never retry. Sent only to
+                 clients that send `X-Clock-Protocol: 2`; older clients get status REJECTED with the same code
+                 plus "stored_for_review": true, which they already handle as permanent (no retry loop).
+  REJECTED       permanent: never retry (validation, idempotency-key reuse, capture under another tenant).
+                 "stored_for_review": false (or absent) means the server kept NO copy: the device must keep it.
   RETRY          transient contention: retry the same op later
   NOT_ATTEMPTED  an earlier op in the batch asked for RETRY; resend in order
 HTTP 401 means refresh credentials; HTTP 503 means the database is unavailable (retry later).
+The response carries "protocol": the server's upload protocol version (2 since capture-scope support).
 """
 from __future__ import annotations
 
@@ -32,6 +38,23 @@ from .inbound import UnknownMessage, apply_message
 from .outbox import LogPublisher, RelayThread, SnsPublisher, relay_once
 
 log = logging.getLogger("clockapi")
+
+UPLOAD_PROTOCOL = 2
+
+
+def client_protocol(header: str | None) -> int:
+    try:
+        return max(1, int(header)) if header else 1
+    except ValueError:
+        return 1
+
+
+def render_result(result: dict, protocol: int) -> dict:
+    """Stored results are canonical (QUARANTINED). Protocol-1 clients treat unknown statuses as "retry", which would
+    loop forever, so they see QUARANTINED as REJECTED (+ stored_for_review: true): permanent, as before."""
+    if protocol >= 2 or result.get("status") != "QUARANTINED":
+        return result
+    return {**result, "status": "REJECTED"}
 
 
 class UploadRequest(BaseModel):
@@ -144,10 +167,12 @@ def create_app(settings: Settings | None = None, db: Database | None = None, key
     # ------------------------------------------------------------------ write path (PowerSync uploadData target)
     @app.post("/v1/clock/upload")
     def upload(body: UploadRequest, ident: Identity = Depends(identity),
-               x_debug_fault: str | None = Header(default=None)):
+               x_debug_fault: str | None = Header(default=None), x_clock_protocol: str | None = Header(default=None)):
         fault = x_debug_fault if settings.fault_injection else None
+        protocol = client_protocol(x_clock_protocol)
         results = clocks.apply_batch(ident, body.ops, fault=fault)
-        return {"results": results, "server_time": iso(clocks.now())}
+        return {"results": [render_result(r, protocol) for r in results], "server_time": iso(clocks.now()),
+                "protocol": UPLOAD_PROTOCOL}
 
     # ------------------------------------------------------------------ internal / admin
     @app.post("/v1/admin/enrollment-codes", dependencies=[Depends(admin)], status_code=201)
@@ -199,6 +224,17 @@ def create_app(settings: Settings | None = None, db: Database | None = None, key
             ops = conn.execute("SELECT count(*) AS n FROM processed_ops p JOIN punches x ON x.op_id = p.op_id "
                                "AND x.tenant_id = p.tenant_id WHERE x.id = ANY(%s)", (wanted,)).fetchone()["n"]
         return {"punches": found, "processed_ops": ops}
+
+    @app.get("/v1/admin/tenants/{tenant}/punch-reviews", dependencies=[Depends(admin)])
+    def punch_reviews(tenant: str, status: str = "NEEDS_REVIEW", limit: int = 50):
+        """Review queue of one tenant (C1). Read-only here: resolution is a later phase."""
+        with db.connection() as conn:
+            found = conn.execute(
+                "SELECT id, device_id, upload_location_id, capture_tenant_id, capture_location_id, capture_device_id, "
+                "op_id, punch_id, employee_ref, punch_type, device_seq, device_time, received_at, reason, "
+                "review_status FROM punch_review_queue WHERE tenant_id=%s AND review_status=%s "
+                "ORDER BY received_at LIMIT %s", (tenant, status, min(limit, 500))).fetchall()
+        return {"reviews": found}
 
     @app.get("/v1/admin/outbox", dependencies=[Depends(admin)])
     def outbox(limit: int = 50):

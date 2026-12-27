@@ -22,6 +22,10 @@ class Settings:
     sns_topic_arns: dict                     # logical topic -> SNS ARN; empty => log publisher (local)
     aws_endpoint_url: str | None
     fault_injection: bool                    # local only: honours X-Debug-Fault headers
+    # Legacy ops (no capture metadata, clients < protocol 2): "stable_device" applies them only when the device
+    # record shows one scope for its whole life; "quarantine" preserves all of them for review (use once every
+    # client sends capture metadata). See docs/postgres-powersync/punch-preservation.md.
+    legacy_capture_policy: str = "stable_device"
 
     @staticmethod
     def from_env() -> "Settings":
@@ -47,4 +51,11 @@ class Settings:
             sns_topic_arns=topics,
             aws_endpoint_url=os.getenv("AWS_ENDPOINT_URL") or None,
             fault_injection=os.getenv("FAULT_INJECTION_ENABLED", "") == "1",
+            legacy_capture_policy=_legacy_policy(os.getenv("LEGACY_CAPTURE_POLICY", "stable_device")),
         )
+
+
+def _legacy_policy(value: str) -> str:
+    if value not in ("stable_device", "quarantine"):
+        raise ValueError(f"LEGACY_CAPTURE_POLICY must be stable_device or quarantine, not {value!r}")
+    return value

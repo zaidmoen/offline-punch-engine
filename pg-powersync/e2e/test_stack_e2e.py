@@ -211,6 +211,24 @@ def test_inbound_offline_clock_sync_reaches_only_that_locations_devices():
     assert not any(t == "forecast_clocks" and r["shift_id"] == shift for t, r in stream_once(a1["access_token"])[1])
 
 
+# ---------------------------------------------------------------------------------------------------- Phase 1 (NOT RUN)
+def test_quarantined_punch_is_stored_server_side_and_never_streamed():
+    """Invariant (C1): a punch for an unknown employee is preserved on the server (review queue) and nothing of it
+    reaches devices through PowerSync: neither a punches row nor any review record. NOT RUN."""
+    t = enroll()
+    o = op(1, "nobody-" + uuid.uuid4().hex[:6])
+    o["capture"] = {"tenant_id": "tenant-a", "location_id": "loc-a1"}
+    r = httpx.post(API + "/v1/clock/upload", json={"ops": [o]}, timeout=20,
+                   headers={"Authorization": "Bearer " + t["access_token"], "X-Clock-Protocol": "2"}).json()["results"][0]
+    assert r["status"] == "QUARANTINED" and r["review_id"]
+    reviews = httpx.get(API + "/v1/admin/tenants/tenant-a/punch-reviews?limit=500", headers=ADMIN).json()["reviews"]
+    assert any(x["op_id"] == o["op_id"] for x in reviews)
+    time.sleep(2)  # give replication time to (wrongly) deliver anything
+    _, rows, _ = stream_once(t["access_token"])
+    assert not any(table == "punch_review_queue" for table, _ in rows)
+    assert not any(table == "punches" and row["id"] == o["payload"]["punch_id"] for table, row in rows)
+
+
 # ---------------------------------------------------------------------------------------------------- outages (last)
 def test_postgresql_outage_then_recovery():
     t = enroll()

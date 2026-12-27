@@ -44,12 +44,23 @@ class PunchPayload(BaseModel):
         return value
 
 
+class CaptureContext(BaseModel):
+    """Scope the device was in when the punch was RECORDED (stamped locally, immutable). Data, never authority:
+    the server authorizes from the verified JWT plus the devices row and only compares against this."""
+    model_config = ConfigDict(extra="forbid")
+    tenant_id: str = Field(pattern=ID_PATTERN)
+    location_id: str = Field(pattern=ID_PATTERN)
+    device_id: str | None = Field(default=None, pattern=ID_PATTERN)
+
+
 class PunchOp(BaseModel):
-    """One queued client mutation. op_id is the idempotency key; seq is the device's local order (diagnostic)."""
+    """One queued client mutation. op_id is the idempotency key; seq is the device's local order (diagnostic).
+    `capture` is absent on legacy ops queued by clients older than protocol 2."""
     model_config = ConfigDict(extra="forbid")  # a client-supplied tenant/location/device is rejected outright
     op_id: UUID
     seq: int = Field(gt=0, le=2**53, strict=True)
     payload: PunchPayload
+    capture: CaptureContext | None = None
 
 
 @dataclass(frozen=True)
@@ -66,7 +77,48 @@ def canonical_hash(value: dict) -> str:
 
 
 def op_hash(op: PunchOp) -> str:
-    return canonical_hash(op.model_dump(mode="json"))
+    dump = op.model_dump(mode="json")
+    if dump.get("capture") is None:
+        # Legacy ops must hash exactly as before Phase 1, or a retry of an op committed before the upgrade would be
+        # misreported as IDEMPOTENCY_KEY_REUSED. (clock_offset_ms: null stays in, as it always was.)
+        dump.pop("capture", None)
+    return canonical_hash(dump)
+
+
+# ---------------------------------------------------------------------------------------------- scope (C2)
+# Reasons a validly formed, authenticated punch is preserved for review instead of applied (punch_review_queue).
+EMPLOYEE_INACTIVE = "EMPLOYEE_INACTIVE"
+EMPLOYEE_NOT_FOUND = "EMPLOYEE_NOT_FOUND"
+SCOPE_MISMATCH = "SCOPE_MISMATCH"                  # captured at another location of the same tenant
+CAPTURE_SCOPE_UNKNOWN = "CAPTURE_SCOPE_UNKNOWN"    # legacy op whose capture scope cannot be established safely
+PUNCH_ID_REUSED = "PUNCH_ID_REUSED"
+# Captured under another tenant: rejected and NOT stored here (that would disclose tenant A's data to tenant B).
+CAPTURE_SCOPE_FOREIGN = "CAPTURE_SCOPE_FOREIGN"
+
+LEGACY_POLICIES = ("stable_device", "quarantine")
+
+
+def scope_decision(capture: CaptureContext | None, auth_tenant: str, auth_location: str,
+                   device_created_at: datetime, device_scope_changed_at: datetime | None, device_time: datetime,
+                   legacy_policy: str, max_skew_s: int) -> str | None:
+    """None => the op may be applied in the authenticated scope; otherwise the reason it must not be.
+
+    Client-supplied values can only ever move an op AWAY from being applied, never grant scope:
+    the authenticated (tenant, location) is the only scope an op is ever applied in."""
+    if capture is not None:
+        if capture.tenant_id != auth_tenant:
+            return CAPTURE_SCOPE_FOREIGN
+        if capture.location_id != auth_location:
+            return SCOPE_MISMATCH
+        return None
+    # Legacy op: never infer its historical location from a token issued after a reassignment.
+    if legacy_policy == "quarantine" or device_scope_changed_at is not None:
+        return CAPTURE_SCOPE_UNKNOWN
+    # The device identity has had exactly one scope. An op that claims to predate the identity was most likely
+    # queued under a previous enrollment (re-enrollment without clearing): restrictive check only.
+    if device_time < device_created_at - timedelta(seconds=max_skew_s):
+        return CAPTURE_SCOPE_UNKNOWN
+    return None
 
 
 def iso(value: datetime | None) -> str | None:

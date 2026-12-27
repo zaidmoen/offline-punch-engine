@@ -12,10 +12,20 @@ import java.util.Base64
 class ApiException(val status: Int, val code: String?) : IOException("HTTP $status ${code ?: ""}")
 
 data class Tokens(val accessToken: String, val refreshToken: String) {
-    /** `exp` claim of the access token (seconds). Read only to schedule refreshes; the servers validate the JWT. */
+    /** Unverified claims. Read only to schedule refreshes and to stamp capture scope; the servers validate the JWT. */
+    private val claims: JSONObject
+        get() = JSONObject(String(Base64.getUrlDecoder().decode(accessToken.split(".")[1])))
+
+    /** `exp` claim of the access token (seconds). */
     val expiresAt: Long
-        get() = JSONObject(String(Base64.getUrlDecoder().decode(accessToken.split(".")[1]))).getLong("exp")
+        get() = claims.getLong("exp")
+
+    /** Scope the server granted this token. Never sent back as authority: the server reads it from the signed JWT. */
+    val scope: TokenScope
+        get() = claims.let { TokenScope(it.getString("tenant_id"), it.getString("location_id"), it.getString("sub")) }
 }
+
+data class TokenScope(val tenantId: String, val locationId: String, val deviceId: String)
 
 /** Thin client for OUR backend API (not PowerSync). HttpURLConnection works unchanged on Android and the JVM. */
 class BackendApi(private val baseUrl: String, private val timeoutMs: Int = 15_000) {
@@ -25,9 +35,17 @@ class BackendApi(private val baseUrl: String, private val timeoutMs: Int = 15_00
     fun refresh(refreshToken: String): Tokens =
         tokens(call("POST", "/v1/auth/refresh", null, JSONObject().put("refresh_token", refreshToken)))
 
-    /** Upload queued mutations. Returns the per-op results array. */
+    /**
+     * Upload queued mutations. Returns the per-op results array. `X-Clock-Protocol: 2` asks for QUARANTINED results
+     * (punch preserved for review on the server) instead of the protocol-1 rendering REJECTED + stored_for_review.
+     */
     fun upload(ops: List<JSONObject>, accessToken: String, debugFault: String? = null): JSONArray =
-        call("POST", "/v1/clock/upload", accessToken, JSONObject().put("ops", JSONArray(ops)), debugFault).getJSONArray("results")
+        call("POST", "/v1/clock/upload", accessToken, JSONObject().put("ops", JSONArray(ops)), debugFault,
+            headers = mapOf("X-Clock-Protocol" to UPLOAD_PROTOCOL.toString())).getJSONArray("results")
+
+    companion object {
+        const val UPLOAD_PROTOCOL = 2
+    }
 
     private fun tokens(o: JSONObject) = Tokens(o.getString("access_token"), o.getString("refresh_token"))
 
@@ -84,9 +102,13 @@ class AuthClient(private val api: BackendApi, private val store: TokenStore, pri
         private set
     private val lock = Any()
 
-    fun enroll(code: String, label: String) = store.save(api.enroll(code, label))
+    /** Enrolls a NEW device identity and stores its tokens. Use [DeviceReassignment] when the device already holds data. */
+    fun enroll(code: String, label: String): Tokens = api.enroll(code, label).also { store.save(it) }
 
     fun isEnrolled() = store.load() != null
+
+    /** Stored tokens without refreshing (may be expired). */
+    fun currentTokens(): Tokens? = synchronized(lock) { store.load() }
 
     fun accessToken(forceRefresh: Boolean = false): String = synchronized(lock) {
         val current = store.load() ?: throw DeviceUnauthorized("not_enrolled")

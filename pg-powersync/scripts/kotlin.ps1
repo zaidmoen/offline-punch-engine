@@ -30,6 +30,10 @@ $out2 = Invoke-Client @("restart-write", "/data/restart"); $out2 | ForEach-Objec
 $out3 = Invoke-Client @("restart-sync", "/data/restart"); $code3 = $LASTEXITCODE
 $out3 | ForEach-Object { "$_" } | Add-Content $log
 docker volume rm -f clock-restart-data | Out-Null
+$out4 = Invoke-Client @("reassign-crash", "/data/reassign"); $out4 | ForEach-Object { "$_" } | Add-Content $log
+$out5 = Invoke-Client @("reassign-resume", "/data/reassign"); $code5 = $LASTEXITCODE
+$out5 | ForEach-Object { "$_" } | Add-Content $log
+docker volume rm -f clock-restart-data | Out-Null
 
 Get-Content $log | Select-String -Pattern '^(PASS|FAIL|SKIP|OBSERVED|SUMMARY)'
-if ($code1 -ne 0 -or $code3 -ne 0) { Write-Host "Some scenarios FAILED; see $log"; exit 1 }
+if ($code1 -ne 0 -or $code3 -ne 0 -or $code5 -ne 0) { Write-Host "Some scenarios FAILED; see $log"; exit 1 }

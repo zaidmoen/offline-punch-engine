@@ -52,7 +52,8 @@ def test_punch_id_reused_under_new_op_is_rejected(clocks, db):
     op = punch(1)
     clocks.apply_batch(me, [op])
     dup = {**op, "op_id": str(uuid.uuid4()), "seq": 2}
-    assert clocks.apply_batch(me, [dup])[0]["code"] == "PUNCH_ID_REUSED"
+    res = clocks.apply_batch(me, [dup])[0]
+    assert res["code"] == "PUNCH_ID_REUSED" and res["status"] == "QUARANTINED"  # Phase 1: preserved, not dropped
     assert len(rows(db, "SELECT 1 FROM punches")) == 1
 
 
@@ -61,6 +62,7 @@ def test_cross_tenant_employee_is_rejected_and_nothing_written(clocks, db):
     res = clocks.apply_batch(me, [punch(1, "e200"), punch(2, "e103")])  # tenant-b employee; other location
     assert [r["code"] for r in res] == ["EMPLOYEE_NOT_FOUND", "EMPLOYEE_NOT_FOUND"]
     assert rows(db, "SELECT 1 FROM punches") == [] and rows(db, "SELECT 1 FROM outbox") == []
+    assert len(rows(db, "SELECT 1 FROM punch_review_queue WHERE tenant_id='tenant-a'")) == 2  # Phase 1: preserved
     assert clocks.apply_batch(me, [{"op_id": "x", "seq": 1, "payload": {}, "tenant_id": "tenant-b"}])[0]["code"] == "INVALID_OP"
 
 

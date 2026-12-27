@@ -7,8 +7,10 @@ import com.powersync.db.crud.CrudEntry
 import com.powersync.db.crud.UpdateType
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
+import java.time.Instant
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -19,14 +21,19 @@ import java.util.concurrent.atomic.AtomicInteger
  * uploadData always calls OUR backend API (never PowerSync, never PostgreSQL). Contract with the SDK:
  *  - return normally after `batch.complete()`  -> the SDK removes the batch from its queue;
  *  - throw                                     -> the SDK keeps the batch and calls uploadData again later.
- * Permanent rejections are moved to the local-only `rejected_uploads` table and completed, so one bad punch can never
- * block the queue. The server's punch row then replaces (or, if rejected, removes) the optimistic local row once the
- * SDK's write checkpoint has been passed by the download stream.
+ *
+ * An op leaves the queue only after the server acknowledged it for THAT op (matched by position and op_id):
+ *  - ACCEPTED / DUPLICATE: committed as attendance;
+ *  - QUARANTINED: committed as a server-side review record (review_id); a local receipt is kept;
+ *  - REJECTED: kept locally in `rejected_uploads` BEFORE completing (server_preserved = 0: possibly the only copy).
+ * A missing, mismatched or unknown result keeps the whole batch queued. Local records use a deterministic id per CRUD
+ * entry, so a crash between recording and `complete()` cannot create a second record on retry.
  */
 class ClockConnector(
     private val powerSyncUrl: String,
     private val api: BackendApi,
     private val auth: AuthClient,
+    private val scopes: DeviceScopeStore,
     private val batchSize: Int = 50,
 ) : PowerSyncBackendConnector() {
     val uploadCalls = AtomicInteger()
@@ -35,9 +42,11 @@ class ClockConnector(
     /** Test-only fault injection (honoured by the local backend only): next upload commits but the response is lost. */
     @Volatile var loseNextResponse = false
 
-    override suspend fun fetchCredentials(): PowerSyncCredentials = withContext(Dispatchers.IO) {
+    override suspend fun fetchCredentials(): PowerSyncCredentials {
         credentialFetches.incrementAndGet()
-        PowerSyncCredentials(endpoint = powerSyncUrl, token = auth.accessToken())
+        val token = withContext(Dispatchers.IO) { auth.accessToken() }
+        auth.currentTokens()?.let { scopes.observeToken(it) }
+        return PowerSyncCredentials(endpoint = powerSyncUrl, token = token)
     }
 
     override suspend fun uploadData(database: PowerSyncDatabase) {
@@ -46,44 +55,70 @@ class ClockConnector(
         val uploadable = mutableListOf<CrudEntry>()
         for (e in batch.crud) {
             if (e.table == "punches" && e.op == UpdateType.PUT) uploadable += e
-            else reject(database, e.id, null, "UNSUPPORTED_LOCAL_MUTATION", "${e.table}:${e.op}")  // punches are immutable
+            else record(database, e, null, "UNSUPPORTED_LOCAL_MUTATION", "${e.table}:${e.op}", preserved = false, reviewId = null)  // punches are immutable
         }
         if (uploadable.isNotEmpty()) {
             val ops = uploadable.map(::toOp)
             val results = withContext(Dispatchers.IO) { send(ops) }
-            for (i in 0 until results.length()) {
+            auth.currentTokens()?.let { scopes.observeToken(it) }   // a refresh may have revealed a new scope
+            if (results.length() != ops.size) throw IOException("acknowledged ${results.length()} of ${ops.size} ops; batch kept")
+            for (i in ops.indices) {
                 val r = results.getJSONObject(i)
-                when (r.getString("status")) {
+                val sent = opIdOf(ops[i])
+                if (!opIdOf(r).equals(sent, ignoreCase = true)) throw IOException("result $i is not for op $sent; batch kept")
+                when (r.optString("status")) {
                     "ACCEPTED", "DUPLICATE" -> Unit
-                    "REJECTED" -> reject(database, uploadable[i].id, r.optString("op_id"), r.optString("code"), ops[i].toString())
-                    else -> throw IOException("server asked to retry (${r.getString("status")}); batch kept in queue")
+                    "QUARANTINED" -> record(database, uploadable[i], sent, r.optString("code"), ops[i].toString(), preserved = true, reviewId = r.optString("review_id"))
+                    "REJECTED" -> record(database, uploadable[i], sent, r.optString("code"), ops[i].toString(),
+                        preserved = r.optBoolean("stored_for_review", false), reviewId = r.optString("review_id").ifEmpty { null })
+                    else -> throw IOException("server asked to retry (${r.optString("status")}); batch kept in queue")
                 }
             }
         }
         batch.complete(null)
     }
 
-    private fun send(ops: List<JSONObject>): org.json.JSONArray {
+    /** JSON null / missing op_id (a corrupt local row) compares as "", so its INVALID_OP result still matches. */
+    private fun opIdOf(o: JSONObject): String = if (o.isNull("op_id")) "" else o.optString("op_id")
+
+    private fun send(ops: List<JSONObject>): JSONArray {
         val fault = if (loseNextResponse) "after-commit".also { loseNextResponse = false } else null
         return try {
             api.upload(ops, auth.accessToken(), fault)
         } catch (e: ApiException) {
             if (e.status != 401) throw e                    // 5xx / 503 database_unavailable: SDK retries later
-            api.upload(ops, auth.accessToken(forceRefresh = true), fault)  // expired/rotated token: refresh once
+            api.upload(ops, auth.accessToken(forceRefresh = true), fault)  // expired/rotated token or new scope: refresh once
         }
     }
 
+    /** Legacy queued rows (recorded before capture support) have no capture columns: sent without `capture`. */
     private fun toOp(e: CrudEntry): JSONObject {
         val d = e.opData ?: throw IOException("punch without data")
-        return JSONObject()
+        val op = JSONObject()
             .put("op_id", d["op_id"])
             .put("seq", d["device_seq"]!!.toLong())
             .put("payload", JSONObject().put("punch_id", e.id).put("employee_id", d["employee_id"])
                 .put("punch_type", d["punch_type"]).put("device_time", d["device_time"]))
+        val tenant = d["capture_tenant_id"]
+        val location = d["capture_location_id"]
+        if (tenant != null && location != null) {
+            op.put("capture", JSONObject().put("tenant_id", tenant).put("location_id", location)
+                .also { c -> d["capture_device_id"]?.let { c.put("device_id", it) } })
+        }
+        return op
     }
 
-    private suspend fun reject(db: PowerSyncDatabase, punchId: String, opId: String?, code: String?, payload: String) {
-        db.execute("INSERT INTO rejected_uploads(id, punch_id, op_id, code, payload) VALUES (uuid(), ?, ?, ?, ?)",
-            listOf(punchId, opId, code, payload))
+    private suspend fun record(
+        db: PowerSyncDatabase, e: CrudEntry, opId: String?, code: String?, payload: String, preserved: Boolean, reviewId: String?,
+    ) {
+        val id = "crud-${e.clientId}"
+        val d = e.opData
+        db.execute(
+            "INSERT INTO rejected_uploads(id, punch_id, op_id, code, payload, server_preserved, review_id, " +
+                "capture_tenant_id, capture_location_id, recorded_at) " +
+                "SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM rejected_uploads WHERE id = ?)",
+            listOf(id, e.id, opId, code, payload, if (preserved) 1L else 0L, reviewId,
+                d?.get("capture_tenant_id"), d?.get("capture_location_id"), Instant.now().toString(), id),
+        )
     }
 }

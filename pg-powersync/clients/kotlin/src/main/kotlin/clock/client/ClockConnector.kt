@@ -7,7 +7,6 @@ import com.powersync.db.crud.CrudEntry
 import com.powersync.db.crud.UpdateType
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
 import java.time.Instant
@@ -22,12 +21,14 @@ import java.util.concurrent.atomic.AtomicInteger
  *  - return normally after `batch.complete()`  -> the SDK removes the batch from its queue;
  *  - throw                                     -> the SDK keeps the batch and calls uploadData again later.
  *
- * An op leaves the queue only after the server acknowledged it for THAT op (matched by position and op_id):
+ * The whole response is validated first ([Acknowledgements.validate]: protocol, structure, count, identities,
+ * status-specific fields). Only a fully valid acknowledgement of every op leads to local side effects and dequeue:
  *  - ACCEPTED / DUPLICATE: committed as attendance;
  *  - QUARANTINED: committed as a server-side review record (review_id); a local receipt is kept;
  *  - REJECTED: kept locally in `rejected_uploads` BEFORE completing (server_preserved = 0: possibly the only copy).
- * A missing, mismatched or unknown result keeps the whole batch queued. Local records use a deterministic id per CRUD
- * entry, so a crash between recording and `complete()` cannot create a second record on retry.
+ * An invalid or incompatible response keeps the whole batch queued and is recorded in `upload_health`
+ * ([UploadHealthStore]); RETRY / NOT_ATTEMPTED keep it queued without side effects. Local records use a
+ * deterministic id per CRUD entry, so a crash between recording and `complete()` cannot create a second record.
  */
 class ClockConnector(
     private val powerSyncUrl: String,
@@ -52,36 +53,37 @@ class ClockConnector(
     override suspend fun uploadData(database: PowerSyncDatabase) {
         val batch = database.getCrudBatch(batchSize) ?: return
         uploadCalls.incrementAndGet()
-        val uploadable = mutableListOf<CrudEntry>()
-        for (e in batch.crud) {
-            if (e.table == "punches" && e.op == UpdateType.PUT) uploadable += e
-            else record(database, e, null, "UNSUPPORTED_LOCAL_MUTATION", "${e.table}:${e.op}", preserved = false, reviewId = null)  // punches are immutable
-        }
+        val (uploadable, unsupported) = batch.crud.partition { it.table == "punches" && it.op == UpdateType.PUT }
         if (uploadable.isNotEmpty()) {
             val ops = uploadable.map(::toOp)
-            val results = withContext(Dispatchers.IO) { send(ops) }
+            val response = withContext(Dispatchers.IO) { send(ops) }
             auth.currentTokens()?.let { scopes.observeToken(it) }   // a refresh may have revealed a new scope
-            if (results.length() != ops.size) throw IOException("acknowledged ${results.length()} of ${ops.size} ops; batch kept")
-            for (i in ops.indices) {
-                val r = results.getJSONObject(i)
-                val sent = opIdOf(ops[i])
-                if (!opIdOf(r).equals(sent, ignoreCase = true)) throw IOException("result $i is not for op $sent; batch kept")
-                when (r.optString("status")) {
-                    "ACCEPTED", "DUPLICATE" -> Unit
-                    "QUARANTINED" -> record(database, uploadable[i], sent, r.optString("code"), ops[i].toString(), preserved = true, reviewId = r.optString("review_id"))
-                    "REJECTED" -> record(database, uploadable[i], sent, r.optString("code"), ops[i].toString(),
-                        preserved = r.optBoolean("stored_for_review", false), reviewId = r.optString("review_id").ifEmpty { null })
-                    else -> throw IOException("server asked to retry (${r.optString("status")}); batch kept in queue")
+            val acks = try {
+                Acknowledgements.validate(response, ops.mapIndexed { i, o -> SentOp(opIdOf(o), uploadable[i].id) })
+            } catch (e: AcknowledgementInvalid) {
+                UploadHealthStore.recordProblem(database, e)          // actionable state; batch stays queued
+                throw e
+            }
+            acks.firstOrNull { it is OpAck.NotYet }?.let { throw IOException("server asked to retry (${(it as OpAck.NotYet).status}); batch kept") }
+            // Every op is acknowledged: local side effects first, dequeue last.
+            acks.forEachIndexed { i, ack ->
+                when (ack) {
+                    is OpAck.Committed -> Unit
+                    is OpAck.Quarantined -> record(database, uploadable[i], ack.opId, ack.code, ops[i].toString(), preserved = true, reviewId = ack.reviewId)
+                    is OpAck.Rejected -> record(database, uploadable[i], ack.opId, ack.code, ops[i].toString(), preserved = false, reviewId = null)
+                    is OpAck.NotYet -> error("unreachable")
                 }
             }
+            UploadHealthStore.recordOk(database)
         }
+        unsupported.forEach { record(database, it, null, "UNSUPPORTED_LOCAL_MUTATION", "${it.table}:${it.op}", preserved = false, reviewId = null) }  // punches are immutable
         batch.complete(null)
     }
 
     /** JSON null / missing op_id (a corrupt local row) compares as "", so its INVALID_OP result still matches. */
     private fun opIdOf(o: JSONObject): String = if (o.isNull("op_id")) "" else o.optString("op_id")
 
-    private fun send(ops: List<JSONObject>): JSONArray {
+    private fun send(ops: List<JSONObject>): JSONObject {
         val fault = if (loseNextResponse) "after-commit".also { loseNextResponse = false } else null
         return try {
             api.upload(ops, auth.accessToken(), fault)

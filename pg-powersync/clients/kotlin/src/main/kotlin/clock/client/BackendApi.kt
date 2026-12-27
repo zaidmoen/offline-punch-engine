@@ -36,12 +36,13 @@ class BackendApi(private val baseUrl: String, private val timeoutMs: Int = 15_00
         tokens(call("POST", "/v1/auth/refresh", null, JSONObject().put("refresh_token", refreshToken)))
 
     /**
-     * Upload queued mutations. Returns the per-op results array. `X-Clock-Protocol: 2` asks for QUARANTINED results
-     * (punch preserved for review on the server) instead of the protocol-1 rendering REJECTED + stored_for_review.
+     * Upload queued mutations. Returns the WHOLE response; the caller validates it ([Acknowledgements.validate])
+     * before trusting any result. `X-Clock-Protocol: 2` asks for QUARANTINED results (punch preserved for review on
+     * the server) instead of the protocol-1 rendering REJECTED + stored_for_review.
      */
-    fun upload(ops: List<JSONObject>, accessToken: String, debugFault: String? = null): JSONArray =
+    fun upload(ops: List<JSONObject>, accessToken: String, debugFault: String? = null): JSONObject =
         call("POST", "/v1/clock/upload", accessToken, JSONObject().put("ops", JSONArray(ops)), debugFault,
-            headers = mapOf("X-Clock-Protocol" to UPLOAD_PROTOCOL.toString())).getJSONArray("results")
+            headers = mapOf("X-Clock-Protocol" to UPLOAD_PROTOCOL.toString()))
 
     companion object {
         const val UPLOAD_PROTOCOL = 2

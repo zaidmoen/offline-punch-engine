@@ -118,3 +118,44 @@ def test_concurrent_requests_with_different_ids_get_one_enrollment(auth, db):
     [t.start() for t in threads]
     [t.join(15) for t in threads]
     assert len(ok) == 1 and len(failed) == 4
+
+
+# ------------------------------------------------------------------------------------------- R11 (NOT RUN)
+def test_no_recovery_once_the_access_token_was_used(auth, db):
+    """Invariant (R11): a device that already uses its access token (no refresh yet) is a functioning device; a
+    retry of its enrollment request must not replace its refresh secret."""
+    code, rid = code_for(auth), str(uuid.uuid4())
+    dev, working = auth.enroll(code, "kiosk", rid)
+    auth.verify(working.access_token)                               # first API request with the delivered tokens
+    with pytest.raises(Unauthorized):
+        auth.enroll(code, "kiosk", rid)
+    assert auth.verify(auth.refresh(working.refresh_token).access_token).device_id == dev   # still works
+
+
+def test_first_use_is_recorded_once_by_api_requests(auth, db):
+    """Invariant: first_used_at is written by the first verified API request and never moved afterwards."""
+    _, t = auth.enroll(code_for(auth), "kiosk", str(uuid.uuid4()))
+    sid = t.refresh_token.split(".")[0]
+    assert rows(db, "SELECT first_used_at FROM device_sessions WHERE id=%s", sid)[0]["first_used_at"] is None
+    auth.verify(t.access_token)
+    first = rows(db, "SELECT first_used_at FROM device_sessions WHERE id=%s", sid)[0]["first_used_at"]
+    auth.verify(t.access_token)
+    assert first is not None and rows(db, "SELECT first_used_at FROM device_sessions WHERE id=%s", sid)[0]["first_used_at"] == first
+
+
+def test_first_use_is_recorded_by_refresh(auth, db):
+    """Invariant: a refresh (rotation) also marks the session as used, even without an API request."""
+    _, t = auth.enroll(code_for(auth), "kiosk", str(uuid.uuid4()))
+    sid = t.refresh_token.split(".")[0]
+    auth.refresh(t.refresh_token)
+    assert rows(db, "SELECT first_used_at FROM device_sessions WHERE id=%s", sid)[0]["first_used_at"] is not None
+
+
+def test_recovered_session_becomes_ineligible_after_its_first_use(auth):
+    """Invariant: after a successful recovery and the first use of the recovered tokens, no further recovery."""
+    code, rid = code_for(auth), str(uuid.uuid4())
+    auth.enroll(code, "kiosk", rid)
+    _, recovered = auth.enroll(code, "kiosk", rid)
+    auth.verify(recovered.access_token)
+    with pytest.raises(Unauthorized):
+        auth.enroll(code, "kiosk", rid)

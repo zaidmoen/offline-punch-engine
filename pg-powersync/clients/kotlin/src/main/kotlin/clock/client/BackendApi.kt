@@ -102,11 +102,27 @@ class FileTokenStore(private val file: File) : TokenStore {
  * enrollment only for the same code AND id, within its window, while the session is unused (ADR-003).
  * Production Android/iOS: app-private storage (or the Keystore/Keychain-backed store next to the tokens).
  */
+/**
+ * A pending enrollment attempt. [codeFingerprint] = SHA-256 of "requestId:code": it lets the client insist on the
+ * ORIGINAL code for a retry (R17) without storing the code. The code is a high-entropy single-use secret and the
+ * request id salts the hash, so the fingerprint does not reveal it. Null for entries written before R17.
+ */
+data class PendingEnrollment(val requestId: String, val codeFingerprint: String?)
+
+fun enrollmentCodeFingerprint(requestId: String, code: String): String =
+    java.security.MessageDigest.getInstance("SHA-256").digest("$requestId:$code".toByteArray()).joinToString("") { "%02x".format(it) }
+
+/** R17: a pending attempt exists for another code; recovering it requires its original code. Nothing was sent. */
+class EnrollmentCodeMismatch : IOException(
+    "an enrollment attempt is pending for a different code: re-enter the ORIGINAL code to recover it, " +
+        "or call abandonPendingEnrollment() if that code is no longer valid")
+
 interface EnrollmentJournal {
     /** null = no attempt pending. Throws [EnrollmentJournalException] (CORRUPTED / UNREADABLE); never guesses. */
-    fun pendingRequestId(): String?
+    fun pending(): PendingEnrollment?
+    fun pendingRequestId(): String? = pending()?.requestId
     /** Durable on return, or throws [EnrollmentJournalException] (WRITE_FAILED): the request must then not be sent. */
-    fun begin(requestId: String)
+    fun begin(requestId: String, codeFingerprint: String)
     /** Removes the entry; an absent entry is success. Throws [EnrollmentJournalException] (CLEANUP_FAILED). */
     fun clear()
 }
@@ -126,25 +142,28 @@ class EnrollmentJournalException(val kind: String, message: String, cause: Throw
  * crash leaves either the previous entry or the new one, never a partial id. Errors are explicit (R16).
  */
 class FileEnrollmentJournal(private val file: File) : EnrollmentJournal {
-    override fun pendingRequestId(): String? {
+    override fun pending(): PendingEnrollment? {
         if (!file.exists()) return null
         val text = try {
             file.readText()
         } catch (e: IOException) {
             throw EnrollmentJournalException(JournalProblem.UNREADABLE, "${file.path}: ${e.message}", e)
         }
-        val id = try { JSONObject(text).opt("request_id") } catch (e: org.json.JSONException) {
+        val obj = try { JSONObject(text) } catch (e: org.json.JSONException) {
             throw EnrollmentJournalException(JournalProblem.CORRUPTED, "${file.path} is not valid JSON", e)
         }
+        val id = obj.opt("request_id")
         if (id !is String || id.isBlank()) throw EnrollmentJournalException(JournalProblem.CORRUPTED, "${file.path} has no request_id")
-        return id
+        val fp = obj.opt("code_fingerprint")
+        if (fp != null && fp !is String) throw EnrollmentJournalException(JournalProblem.CORRUPTED, "${file.path} has a malformed code_fingerprint")
+        return PendingEnrollment(id, fp as String?)
     }
 
-    override fun begin(requestId: String) {
+    override fun begin(requestId: String, codeFingerprint: String) {
         val tmp = File(file.parentFile, file.name + ".tmp")
         try {
             java.io.FileOutputStream(tmp).use { out ->
-                out.write(JSONObject().put("request_id", requestId).toString().toByteArray())
+                out.write(JSONObject().put("request_id", requestId).put("code_fingerprint", codeFingerprint).toString().toByteArray())
                 out.fd.sync()                                          // durable before it becomes visible
             }
             try {
@@ -193,7 +212,17 @@ class AuthClient(
     fun enroll(code: String, label: String, requestId: String? = null): Tokens = synchronized(lock) {
         // R16: a corrupted/unreadable journal or a failed durable write throws BEFORE anything is transmitted.
         val rid = requestId ?: journal?.let { j ->
-            j.pendingRequestId() ?: java.util.UUID.randomUUID().toString().also { j.begin(it) }
+            val pending = j.pending()
+            if (pending != null) {
+                // R17: a retry must present the ORIGINAL code; a different code would consume it under this request
+                // id and leave the earlier attempt's identity orphaned.
+                if (pending.codeFingerprint != null && pending.codeFingerprint != enrollmentCodeFingerprint(pending.requestId, code)) {
+                    throw EnrollmentCodeMismatch()
+                }
+                pending.requestId
+            } else {
+                java.util.UUID.randomUUID().toString().also { j.begin(it, enrollmentCodeFingerprint(it, code)) }
+            }
         } ?: java.util.UUID.randomUUID().toString()
         val tokens = api.enroll(code, label, rid)
         store.save(tokens)
@@ -214,6 +243,9 @@ class AuthClient(
      * code has expired and a new one was issued. The server may hold an unclaimed identity for it (ADR-003).
      */
     fun abandonPendingEnrollment() = synchronized(lock) { journal?.clear() }
+
+    /** True while an enrollment attempt is journaled but its tokens were not stored yet (retry with the same code). */
+    fun hasPendingEnrollment(): Boolean = synchronized(lock) { journal?.pending() != null }
 
     fun isEnrolled() = store.load() != null
 

@@ -74,8 +74,25 @@ class Device(val name: String, val tenant: String, val location: String, dir: Fi
     var network: Boolean = true
         set(v) { field = v; apiProxy.online = v; psProxy.online = v }
 
-    suspend fun enroll() {
-        if (!auth.isEnrolled()) auth.enroll(enrollmentCode(tenant, location), name)
+    /** In memory only, like a code typed into the enrollment screen: reused by retries, never written to disk. */
+    private var heldCode: String? = null
+
+    /**
+     * R17: the demo follows the recovery contract. A retry reuses the held code (same process) and the journal's
+     * request id. After a restart the held code is gone: if an attempt is pending, the ORIGINAL code must be supplied
+     * (an operator re-enters it); a new code is never minted silently for a pending attempt.
+     */
+    suspend fun enroll(originalCode: String? = null) {
+        if (!auth.isEnrolled()) {
+            val code = originalCode ?: heldCode ?: if (auth.hasPendingEnrollment()) {
+                throw IllegalStateException("$name: an enrollment attempt is pending; re-enter its ORIGINAL code to recover it")
+            } else {
+                enrollmentCode(tenant, location)
+            }
+            heldCode = code
+            auth.enroll(code, name)
+            heldCode = null
+        }
         scopes.initializeIfMissing(auth.currentTokens())   // app start: adopt the token's scope for new punches
     }
     suspend fun connect() = db.connect(connector)

@@ -130,8 +130,8 @@ class AuthService:
 
         R4: when the response to a committed enrollment is lost, the device retries with the SAME `request_id`
         (client-generated, persisted before the first attempt). Within ENROLL_REPLAY_SECONDS, and only while that
-        session has never been refreshed, the retry gets the same device identity with a NEW refresh secret; the
-        secret of the lost response becomes useless. Any other request id, or no id, still gets enrollment_invalid:
+        session has never been used (R11: no API request and no refresh with its credentials), the retry gets the
+        same device identity with a NEW refresh secret; the secret of the lost response becomes useless. Any other request id, or no id, still gets enrollment_invalid:
         the code is never reusable. Concurrent retries of one request serialize on the code row; the last response
         wins and earlier refresh secrets are invalidated (clients enroll one request at a time).
         """
@@ -167,11 +167,15 @@ class AuthService:
                 or not hmac.compare_digest(prev["request_id"], request_id)
                 or (now - prev["used_at"]).total_seconds() > self.s.enroll_replay_seconds):
             return None
-        s = conn.execute("SELECT s.id, s.revoked, s.previous_hash, d.status, d.tenant_id, d.location_id FROM device_sessions s "
-                         "JOIN devices d ON d.id = s.device_id WHERE s.device_id=%s FOR UPDATE OF s",
+        s = conn.execute("SELECT s.id, s.revoked, s.previous_hash, s.first_used_at, d.status, d.tenant_id, d.location_id "
+                         "FROM device_sessions s JOIN devices d ON d.id = s.device_id WHERE s.device_id=%s FOR UPDATE OF s",
                          (prev["device_id"],)).fetchone()
-        if not s or s["revoked"] or s["previous_hash"] is not None or s["status"] != "active":
-            return None   # revoked, or the tokens were already received and used: nothing was lost
+        # R11 eligibility. Enrollment completion is only observable through use: an access token presented to the API
+        # or a refresh both set first_used_at. A session that was used is a functioning device: recovering would
+        # replace its refresh secret, so it is refused. previous_hash IS NULL alone (never refreshed) is not enough.
+        if (not s or s["revoked"] or s["status"] != "active" or s["previous_hash"] is not None
+                or s["first_used_at"] is not None):
+            return None
         conn.execute("UPDATE device_sessions SET current_hash=%s WHERE id=%s", (_sha(secret), s["id"]))
         return prev["device_id"], s["tenant_id"], s["location_id"], s["id"]   # scope from the authoritative device row
 
@@ -205,10 +209,11 @@ class AuthService:
                 if s["device_status"] != "active":
                     raise Unauthorized("device_revoked")
                 if grace_retry:  # replace the never-delivered token; keep `previous` and the window anchored
-                    conn.execute("UPDATE device_sessions SET current_hash=%s WHERE id=%s", (_sha(new_secret), sid))
-                else:
-                    conn.execute("UPDATE device_sessions SET previous_hash=current_hash, current_hash=%s, rotated_at=%s "
+                    conn.execute("UPDATE device_sessions SET current_hash=%s, first_used_at=coalesce(first_used_at, %s) "
                                  "WHERE id=%s", (_sha(new_secret), now, sid))
+                else:
+                    conn.execute("UPDATE device_sessions SET previous_hash=current_hash, current_hash=%s, rotated_at=%s, "
+                                 "first_used_at=coalesce(first_used_at, %s) WHERE id=%s", (_sha(new_secret), now, now, sid))
         if reuse:
             raise Unauthorized("refresh_reused")
         return self._tokens(s["device_id"], s["tenant_id"], s["location_id"], sid, new_secret)
@@ -255,10 +260,13 @@ class AuthService:
         if check_revocation:
             with self.db.connection() as conn:
                 row = conn.execute(
-                    "SELECT s.revoked, s.device_id, s.tenant_id, d.status, d.location_id FROM device_sessions s "
+                    "SELECT s.revoked, s.device_id, s.tenant_id, s.first_used_at, d.status, d.location_id FROM device_sessions s "
                     "JOIN devices d ON d.id = s.device_id WHERE s.id=%s", (ident.session_id,)).fetchone()
-            if not row or row["revoked"] or row["device_id"] != ident.device_id or row["tenant_id"] != ident.tenant_id:
-                raise Unauthorized("session_revoked")
-            if row["status"] != "active" or row["location_id"] != ident.location_id:
-                raise Unauthorized("device_revoked")
+                if not row or row["revoked"] or row["device_id"] != ident.device_id or row["tenant_id"] != ident.tenant_id:
+                    raise Unauthorized("session_revoked")
+                if row["status"] != "active" or row["location_id"] != ident.location_id:
+                    raise Unauthorized("device_revoked")
+                if row["first_used_at"] is None:  # R11: at most one write per session lifetime
+                    conn.execute("UPDATE device_sessions SET first_used_at=now() WHERE id=%s AND first_used_at IS NULL",
+                                 (ident.session_id,))
         return ident

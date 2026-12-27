@@ -29,6 +29,8 @@ public let clockSchema = Schema(tables: [
     Table(name: "rejected_uploads", columns: [.text("punch_id"), .text("op_id"), .text("code"), .text("payload"),
                                               .integer("server_preserved"), .text("review_id"), .text("capture_tenant_id"),
                                               .text("capture_location_id"), .text("recorded_at"), .text("exported_at")], localOnly: true),
+    // Single row id='current': why uploads are stalled (UploadHealthStore). OK when absent.
+    Table(name: "upload_health", columns: [.text("state"), .text("detail"), .text("since"), .text("updated_at")], localOnly: true),
     // Single row id='current': scope stamped on new punches + reassignment state (same as the Kotlin client).
     Table(name: "device_scope", columns: [.text("tenant_id"), .text("location_id"), .text("device_id"), .text("state"),
                                           .text("phase"), .text("observed_tenant_id"), .text("observed_location_id"),
@@ -146,19 +148,13 @@ public final class ClockConnector: PowerSyncBackendConnector {
         return PowerSyncCredentials(endpoint: powerSyncURL, token: token)
     }
 
-    /// An op leaves the queue only after a result for THAT op (same position, same op_id): ACCEPTED/DUPLICATE,
-    /// QUARANTINED (server review record; local receipt kept) or REJECTED (kept locally first). Anything else,
-    /// including a short or mismatched result list, keeps the whole batch queued.
+    /// The whole response is validated first (Acknowledgements.validate: protocol 2, structure, count, identities,
+    /// status-specific fields). Only then: QUARANTINED -> local receipt, REJECTED -> local record (possibly the only
+    /// copy), and finally dequeue. Anything invalid keeps the whole batch queued and is recorded in upload_health.
     public override func uploadData(database: PowerSyncDatabaseProtocol) async throws {
         guard let batch = try await database.getCrudBatch(limit: 50) else { return }
-        var uploadable: [CrudEntry] = []
-        for entry in batch.crud {
-            if entry.table == "punches" && entry.op == .put { uploadable.append(entry) }
-            else {
-                let payload = try PayloadJSON.encode(["table": entry.table, "id": entry.id, "op": "\(entry.op)"])
-                try await record(database, entry, opId: nil, code: "UNSUPPORTED_LOCAL_MUTATION", payload: payload, preserved: false, reviewId: nil)
-            }
-        }
+        let uploadable = batch.crud.filter { $0.table == "punches" && $0.op == .put }
+        let unsupported = batch.crud.filter { !($0.table == "punches" && $0.op == .put) }
         if !uploadable.isEmpty {
             let ops: [[String: Any]] = try uploadable.map { e in
                 guard let d = e.opData, let opId = d["op_id"] ?? nil, let seq = (d["device_seq"] ?? nil).flatMap(Int64.init) else {
@@ -174,39 +170,46 @@ public final class ClockConnector: PowerSyncBackendConnector {
                 }
                 return op
             }
-            let results = try await send(ops)
+            let payloads = try ops.map { try PayloadJSON.encode($0) }   // fail before any side effect if not representable
+            let response = try await send(ops)
             if let t = await auth.currentTokens() { try await scopes.observeToken(t) }
-            guard results.count == ops.count else { throw ClockError.retryLater("acknowledged \(results.count) of \(ops.count)") }
-            for (i, r) in results.enumerated() {
-                let sent = ops[i]["op_id"] as? String ?? ""
-                guard (r["op_id"] as? String)?.lowercased() == sent.lowercased() else { throw ClockError.retryLater("result \(i) is not for op \(sent)") }
-                switch r["status"] as? String {
-                case "ACCEPTED", "DUPLICATE": continue
-                case "QUARANTINED":
-                    try await record(database, uploadable[i], opId: sent, code: r["code"] as? String ?? "QUARANTINED",
-                                     payload: try PayloadJSON.encode(ops[i]), preserved: true, reviewId: r["review_id"] as? String)
-                case "REJECTED":
-                    try await record(database, uploadable[i], opId: sent, code: r["code"] as? String ?? "REJECTED", payload: try PayloadJSON.encode(ops[i]),
-                                     preserved: (r["stored_for_review"] as? Bool) ?? false, reviewId: r["review_id"] as? String)
-                default:
-                    throw ClockError.retryLater(r["status"] as? String ?? "?")   // RETRY / NOT_ATTEMPTED / unknown: keep batch
+            let acks: [OpAck]
+            do {
+                acks = try Acknowledgements.validate(response, sent: ops.enumerated().map { i, o in
+                    SentOp(opId: o["op_id"] as? String ?? "", punchId: uploadable[i].id) })
+            } catch let invalid as AcknowledgementInvalid {
+                try await UploadHealthStore.recordProblem(database, invalid)   // actionable state; batch stays queued
+                throw invalid
+            }
+            if case let .notYet(_, status)? = acks.first(where: { if case .notYet = $0 { return true } else { return false } }) {
+                throw ClockError.retryLater(status)                           // RETRY / NOT_ATTEMPTED: no side effects
+            }
+            for (i, ack) in acks.enumerated() {   // every op acknowledged: local records first, dequeue last
+                switch ack {
+                case .committed: continue
+                case let .quarantined(opId, code, reviewId):
+                    try await record(database, uploadable[i], opId: opId, code: code, payload: payloads[i], preserved: true, reviewId: reviewId)
+                case let .rejected(opId, code):
+                    try await record(database, uploadable[i], opId: opId, code: code, payload: payloads[i], preserved: false, reviewId: nil)
+                case .notYet: continue   // unreachable (handled above)
                 }
             }
+            try await UploadHealthStore.recordOk(database)
+        }
+        for entry in unsupported {   // local decision, recorded only after the acknowledgement was validated
+            let payload = try PayloadJSON.encode(["table": entry.table, "id": entry.id, "op": "\(entry.op)"])
+            try await record(database, entry, opId: nil, code: "UNSUPPORTED_LOCAL_MUTATION", payload: payload, preserved: false, reviewId: nil)
         }
         try await batch.complete()
     }
 
-    private func send(_ ops: [[String: Any]]) async throws -> [[String: Any]] {
+    /// Returns the WHOLE response; the caller validates it before trusting any result.
+    private func send(_ ops: [[String: Any]]) async throws -> [String: Any] {
         let headers = ["X-Clock-Protocol": String(BackendApi.uploadProtocol)]
-        func results(_ json: [String: Any]) throws -> [[String: Any]] {
-            guard let r = json["results"] as? [[String: Any]] else { throw ClockError.retryLater("no results in response") }
-            return r
-        }
         do {
-            return try results(try await api.call("v1/clock/upload", body: ["ops": ops], bearer: try await auth.accessToken(), headers: headers))
+            return try await api.call("v1/clock/upload", body: ["ops": ops], bearer: try await auth.accessToken(), headers: headers)
         } catch ClockError.http(401, _) {
-            return try results(try await api.call("v1/clock/upload", body: ["ops": ops],
-                                                  bearer: try await auth.accessToken(forceRefresh: true), headers: headers))
+            return try await api.call("v1/clock/upload", body: ["ops": ops], bearer: try await auth.accessToken(forceRefresh: true), headers: headers)
         }
     }
 

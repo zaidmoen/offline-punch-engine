@@ -13,7 +13,11 @@ Write-result statuses (per op):
   RETRY          transient contention: retry the same op later
   NOT_ATTEMPTED  an earlier op in the batch asked for RETRY; resend in order
 HTTP 401 means refresh credentials; HTTP 503 means the database is unavailable (retry later).
-The response carries "protocol": the server's upload protocol version (2 since capture-scope support).
+Protocol contract (docs/postgres-powersync/protocol-and-acknowledgements.md):
+  request  `X-Clock-Protocol: N` (absent = 1)
+  response "protocol": the version THIS response was rendered with = min(N, server max);
+           "server_protocol": the server's maximum. A client that requires protocol 2 must refuse (keep its queue)
+           when "protocol" is missing or differs, e.g. when talking to a server older than capture support.
 """
 from __future__ import annotations
 
@@ -169,10 +173,10 @@ def create_app(settings: Settings | None = None, db: Database | None = None, key
     def upload(body: UploadRequest, ident: Identity = Depends(identity),
                x_debug_fault: str | None = Header(default=None), x_clock_protocol: str | None = Header(default=None)):
         fault = x_debug_fault if settings.fault_injection else None
-        protocol = client_protocol(x_clock_protocol)
+        protocol = min(client_protocol(x_clock_protocol), UPLOAD_PROTOCOL)   # negotiated, echoed below
         results = clocks.apply_batch(ident, body.ops, fault=fault)
         return {"results": [render_result(r, protocol) for r in results], "server_time": iso(clocks.now()),
-                "protocol": UPLOAD_PROTOCOL}
+                "protocol": protocol, "server_protocol": UPLOAD_PROTOCOL}
 
     # ------------------------------------------------------------------ internal / admin
     @app.post("/v1/admin/enrollment-codes", dependencies=[Depends(admin)], status_code=201)

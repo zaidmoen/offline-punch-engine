@@ -11,7 +11,8 @@ Exactly-once business effect under at-least-once delivery, per op, in ONE Postgr
       recorded under another tenant is REJECTED and nothing of it is stored here.
   2. authorize the employee against (tenant, location) taken from the verified token, never from the body.
      Unknown or inactive employee, or a reused punch_id: preserved in punch_review_queue (C1), no attendance effect.
-  3. serialize all punches of one employee at one location (transaction-scoped advisory lock).
+  3. serialize all punches of one employee at one location (transaction-scoped advisory lock), then read the
+     employee row FOR SHARE so its status cannot change before this op commits.
   4. apply the domain decision: punch row, actual clock insert/update, conflict row.
   5. write outbox rows (SNS messages) in the same transaction.
   6. store the result in processed_ops.
@@ -120,14 +121,19 @@ class ClockService:
         if scope:  # SCOPE_MISMATCH / CAPTURE_SCOPE_UNKNOWN: preserved, no employee lookup, no attendance effect
             return finish(self._quarantine(conn, ident, op, scope, received))
 
-        emp = conn.execute("SELECT * FROM employees WHERE tenant_id=%s AND location_id=%s AND employee_id=%s",
+        # Lock order (docs/postgres-powersync/transactions-and-locking.md): devices FOR SHARE -> processed_ops claim ->
+        # employee advisory lock -> employees row FOR SHARE -> clock rows. The row lock makes the status we act on
+        # the status at COMMIT: a concurrent deactivation (inbound upsert = row UPDATE) either commits first and is
+        # seen here, or waits until this op commits. Reading the status before any lock (as before) let an op apply
+        # attendance for an employee whose deactivation had already committed.
+        conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                     (f"{ident.tenant_id}|{ident.location_id}|{p.employee_id}",))
+        emp = conn.execute("SELECT * FROM employees WHERE tenant_id=%s AND location_id=%s AND employee_id=%s FOR SHARE",
                            (ident.tenant_id, ident.location_id, p.employee_id)).fetchone()
         if not emp:  # same code for another tenant's employee and an unknown one: no existence oracle
             return finish(self._quarantine(conn, ident, op, EMPLOYEE_NOT_FOUND, received))
         if emp["status"] != "active":  # provisional POC policy: preserved for review, no clock change, no event
             return finish(self._quarantine(conn, ident, op, EMPLOYEE_INACTIVE, received))
-        conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
-                     (f"{ident.tenant_id}|{ident.location_id}|{p.employee_id}",))
         if conn.execute("SELECT 1 FROM punches WHERE id=%s", (str(p.punch_id),)).fetchone():
             return finish(self._quarantine(conn, ident, op, PUNCH_ID_REUSED, received))
 

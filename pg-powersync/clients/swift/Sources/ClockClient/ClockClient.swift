@@ -104,25 +104,49 @@ public struct BackendApi: Sendable {
 /// R13: durable identity of the enrollment attempt in progress. Holds ONLY the client-generated request id, never the
 /// enrollment code. The id alone grants nothing (server: same code AND id, within the window, unused session).
 public protocol EnrollmentJournal: Sendable {
-    func pendingRequestId() -> String?
-    func begin(_ requestId: String)
-    func clear()
+    /// nil = no attempt pending. Throws EnrollmentJournalError (.corrupted / .unreadable); never guesses.
+    func pendingRequestId() throws -> String?
+    /// Durable on return, or throws .writeFailed: the enrollment request must then not be sent.
+    func begin(_ requestId: String) throws
+    /// Removes the entry; an absent entry is success. Throws .cleanupFailed.
+    func clear() throws
 }
 
-/// File-backed journal (app-private container); written atomically.
+/// R16: why the journal could not be used. A missing journal is not an error.
+public enum EnrollmentJournalError: Error, Equatable, Sendable {
+    case corrupted(String)      // present but not a valid entry
+    case unreadable(String)     // present but cannot be read
+    case writeFailed(String)    // could not be made durable: do not transmit
+    case cleanupFailed(String)  // enrollment succeeded, entry could not be removed
+}
+
+/// File-backed journal (app-private container); `.atomic` writes go to a temporary file that replaces the target.
 public struct FileEnrollmentJournal: EnrollmentJournal {
     let url: URL
     public init(url: URL) { self.url = url }
-    public func pendingRequestId() -> String? {
-        guard let data = try? Data(contentsOf: url),
-              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
-        return (obj["request_id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+
+    public func pendingRequestId() throws -> String? {
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        let data: Data
+        do { data = try Data(contentsOf: url) } catch { throw EnrollmentJournalError.unreadable("\(url.path): \(error)") }
+        guard let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            throw EnrollmentJournalError.corrupted("\(url.path) is not a JSON object")
+        }
+        guard let id = obj["request_id"] as? String, !id.isEmpty else { throw EnrollmentJournalError.corrupted("\(url.path) has no request_id") }
+        return id
     }
-    public func begin(_ requestId: String) {
-        let data = (try? JSONSerialization.data(withJSONObject: ["request_id": requestId])) ?? Data()
-        try? data.write(to: url, options: .atomic)
+
+    public func begin(_ requestId: String) throws {
+        do {
+            let data = try JSONSerialization.data(withJSONObject: ["request_id": requestId])
+            try data.write(to: url, options: [.atomic])
+        } catch { throw EnrollmentJournalError.writeFailed("\(url.path): \(error)") }
     }
-    public func clear() { try? FileManager.default.removeItem(at: url) }
+
+    public func clear() throws {
+        guard FileManager.default.fileExists(atPath: url.path) else { return }
+        do { try FileManager.default.removeItem(at: url) } catch { throw EnrollmentJournalError.cleanupFailed("\(url.path): \(error)") }
+    }
 }
 
 public actor AuthClient {
@@ -137,16 +161,28 @@ public actor AuthClient {
     /// Note: actor methods interleave at `await`; callers must not run two enrollments concurrently (audit M2).
     @discardableResult
     public func enroll(code: String, label: String, requestId: String? = nil) async throws -> Tokens {
+        // R16: a corrupted/unreadable journal or a failed durable write throws BEFORE anything is transmitted.
         let rid: String
         if let requestId { rid = requestId }
-        else if let pending = journal?.pendingRequestId() { rid = pending }
-        else { rid = UUID().uuidString.lowercased(); journal?.begin(rid) }
+        else if let journal {
+            if let pending = try journal.pendingRequestId() { rid = pending }
+            else { rid = UUID().uuidString.lowercased(); try journal.begin(rid) }
+        } else { rid = UUID().uuidString.lowercased() }
         let t = api.tokens(try await api.call("v1/auth/enroll", body: ["enrollment_code": code, "device_label": label,
                                                                         "enrollment_request_id": rid]))
         store.save(t)
-        if requestId == nil { journal?.clear() }
+        if requestId == nil, let journal {
+            // Tokens are stored; a leftover id is harmless (redeemable only with this spent code): report, do not throw.
+            do { try journal.clear(); lastJournalCleanupError = nil } catch { lastJournalCleanupError = error as? EnrollmentJournalError }
+        }
         return t
     }
+
+    /// R16: set when the last successful enrollment could not remove its journal entry (harmless, observable).
+    public private(set) var lastJournalCleanupError: EnrollmentJournalError?
+
+    /// Explicit operator decision: drop a pending attempt (corrupted journal, or the original code expired).
+    public func abandonPendingEnrollment() throws { try journal?.clear() }
 
     public func currentTokens() -> Tokens? { store.load() }
 

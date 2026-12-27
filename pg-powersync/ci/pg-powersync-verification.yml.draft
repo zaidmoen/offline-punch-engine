@@ -1,0 +1,196 @@
+# DRAFT: NOT ACTIVE. Proposed GitHub Actions workflow for the PostgreSQL + PowerSync implementation.
+# It lives outside .github/workflows on purpose. To activate (after approval), copy it to
+#   .github/workflows/pg-powersync-verification.yml
+# Plan, rationale and the requirement-to-job map: docs/postgres-powersync/verification-plan.md
+#
+# Expectations for the first run: the Kotlin test source set, the Phase 1.1+ Kotlin code and the whole Swift package
+# have never been compiled, so compile errors in those jobs are expected and are part of what this workflow exists
+# to find. No job is allowed to pass by skipping: REQUIRE_DATABASE / REQUIRE_STACK turn skips into failures.
+
+name: pg-powersync verification (draft)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ['feat/**']
+    paths: ['pg-powersync/**', '.github/workflows/pg-powersync-verification.yml']
+  pull_request:
+    paths: ['pg-powersync/**', '.github/workflows/pg-powersync-verification.yml']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pg-powersync-verification-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHON_VERSION: '3.12'
+  COMPOSE: docker compose -f pg-powersync/compose.yaml
+  TEST_DATABASE_URL: postgresql://clock:clock-local-only@127.0.0.1:15435/clock_test
+
+jobs:
+  # 1. Pure backend rules: no database, fastest feedback.
+  backend-unit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults: { run: { working-directory: pg-powersync/backend } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '${{ env.PYTHON_VERSION }}', cache: pip, cache-dependency-path: pg-powersync/backend/requirements-dev.txt }
+      - run: pip install -r requirements-dev.txt
+      - name: Domain rules, scope decision, legacy op hash
+        run: pytest -v -p no:cacheprovider tests/test_domain.py
+
+  # 2. Backend against real PostgreSQL 16 (logical WAL, roles and clock_test created by the init scripts).
+  backend-integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    needs: backend-unit
+    env: { REQUIRE_DATABASE: '1' }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '${{ env.PYTHON_VERSION }}', cache: pip, cache-dependency-path: pg-powersync/backend/requirements-dev.txt }
+      - run: pip install -r pg-powersync/backend/requirements-dev.txt
+      - name: Start PostgreSQL only
+        run: $COMPOSE up -d --wait postgres
+      - name: Write path, idempotency, constraints, outbox
+        working-directory: pg-powersync/backend
+        run: pytest -v -p no:cacheprovider tests/test_clocks.py tests/test_integrations.py
+      - name: Punch preservation, capture scope, tenant isolation, legacy policy, client downgrade
+        working-directory: pg-powersync/backend
+        run: pytest -v -p no:cacheprovider tests/test_punch_preservation.py
+      - name: Authentication and enrollment recovery (incl. concurrency)
+        working-directory: pg-powersync/backend
+        run: pytest -v -p no:cacheprovider tests/test_auth.py tests/test_enrollment_recovery.py
+      - name: Concurrency (independent connections)
+        working-directory: pg-powersync/backend
+        run: pytest -v -p no:cacheprovider tests/test_concurrency.py
+      - name: HTTP contract (protocol negotiation, enrollment request id)
+        working-directory: pg-powersync/backend
+        run: pytest -v -p no:cacheprovider tests/test_api_contract.py
+      - name: PostgreSQL logs
+        if: failure()
+        run: $COMPOSE logs postgres
+
+  # 3. Migration compatibility: an existing database created by older schemas upgrades in place without data loss.
+  migration-compatibility:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: backend-unit
+    env: { REQUIRE_DATABASE: '1', PGPASSWORD: clock-local-only }
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }                     # needs the historical schema files
+      - uses: actions/setup-python@v5
+        with: { python-version: '${{ env.PYTHON_VERSION }}', cache: pip, cache-dependency-path: pg-powersync/backend/requirements-dev.txt }
+      - run: pip install -r pg-powersync/backend/requirements-dev.txt
+      - run: $COMPOSE up -d --wait postgres
+      - name: For each historical schema, build a database, add data, upgrade with HEAD, verify
+        run: |
+          set -euo pipefail
+          psql_() { psql -h 127.0.0.1 -p 15435 -U clock -v ON_ERROR_STOP=1 "$@"; }
+          for rev in 9358204 43b1f4c 8e32210; do
+            db="mig_${rev}"
+            psql_ -d clock -c "DROP DATABASE IF EXISTS ${db}" -c "CREATE DATABASE ${db}"
+            git show "${rev}:pg-powersync/db/01-schema.sql" | psql_ -d "${db}"
+            psql_ -d "${db}" <<'SQL'
+              INSERT INTO locations(id, tenant_id, name) VALUES ('loc-a1','tenant-a','A1') ON CONFLICT DO NOTHING;
+              INSERT INTO employees(id, tenant_id, location_id, employee_id, display_name)
+                VALUES ('tenant-a:loc-a1:e1','tenant-a','loc-a1','e1','E1') ON CONFLICT DO NOTHING;
+              INSERT INTO devices(id, tenant_id, location_id, label) VALUES ('dev_old','tenant-a','loc-a1','old') ON CONFLICT DO NOTHING;
+          SQL
+            before=$(psql_ -d "${db}" -tAc "SELECT (SELECT count(*) FROM locations)||'/'||(SELECT count(*) FROM employees)||'/'||(SELECT count(*) FROM devices)")
+            for pass in 1 2; do                       # HEAD schema applied twice: must be idempotent
+              DATABASE_URL="postgresql://clock:clock-local-only@127.0.0.1:15435/${db}" \
+                python -c "import sys; sys.path.insert(0,'pg-powersync/backend'); from clockapi.db import apply_schema; import os; apply_schema(os.environ['DATABASE_URL'])"
+            done
+            after=$(psql_ -d "${db}" -tAc "SELECT (SELECT count(*) FROM locations)||'/'||(SELECT count(*) FROM employees)||'/'||(SELECT count(*) FROM devices)")
+            test "${before}" = "${after}" || { echo "row counts changed: ${before} -> ${after}"; exit 1; }
+            test "$(psql_ -d "${db}" -tAc "SELECT scope_history_complete FROM devices WHERE id='dev_old'")" = "f"
+            psql_ -d "${db}" -tAc "SELECT 1 FROM information_schema.tables WHERE table_name='punch_review_queue'" | grep -q 1
+            psql_ -d "${db}" -tAc "SELECT 1 FROM information_schema.columns WHERE table_name='device_sessions' AND column_name='first_used_at'" | grep -q 1
+            psql_ -d "${db}" -tAc "SELECT 1 FROM information_schema.columns WHERE table_name='enrollment_codes' AND column_name='request_id'" | grep -q 1
+            echo "${rev}: upgraded in place, ${after} rows preserved"
+          done
+      - name: In-test migration case
+        working-directory: pg-powersync/backend
+        run: pytest -v -p no:cacheprovider "tests/test_punch_preservation.py::test_13h_migration_marks_preexisting_devices_history_unknown"
+
+  # 4. Full stack: PostgreSQL + API + self-hosted PowerSync, HTTP-level isolation, idempotency and real outages.
+  stack-e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    needs: [backend-integration, migration-compatibility]
+    env: { REQUIRE_STACK: '1' }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '${{ env.PYTHON_VERSION }}', cache: pip, cache-dependency-path: pg-powersync/backend/requirements-dev.txt }
+      - run: pip install -r pg-powersync/backend/requirements-dev.txt
+      - name: Start the stack (access token TTL 60 s so expiry happens during the run)
+        run: ACCESS_TOKEN_TTL_SECONDS=60 $COMPOSE up -d --build --wait
+      - name: PowerSync streams, tenant/location isolation, lost responses, outages, quarantine never streamed
+        run: pytest -v -s -p no:cacheprovider pg-powersync/e2e
+      - name: Stack logs
+        if: always()
+        run: $COMPOSE logs --no-color > stack.log 2>&1 || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: stack-e2e-logs, path: stack.log }
+
+  # 5. Kotlin: unit tests (no stack) and the PowerSync Kotlin SDK scenarios against the real stack.
+  kotlin:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    needs: backend-integration
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.10.2' }
+      - name: Compile and unit tests (acknowledgement contract, sync gate, gated sender, enrollment journal)
+        working-directory: pg-powersync/clients/kotlin
+        run: gradle --no-daemon test installDist
+      - name: Start the stack
+        run: ACCESS_TOKEN_TTL_SECONDS=60 $COMPOSE up -d --build --wait
+      - name: SDK scenarios (in-process, incl. reassignment, tenant gate, recovery, enrollment)
+        env: { API_URL: 'http://127.0.0.1:18081', POWERSYNC_URL: 'http://127.0.0.1:18091', PG_URL: 'jdbc:postgresql://127.0.0.1:15435/clock' }
+        working-directory: pg-powersync/clients/kotlin
+        run: build/install/clock-client/bin/clock-client all
+      - name: Two-process restart scenarios
+        env: { API_URL: 'http://127.0.0.1:18081', POWERSYNC_URL: 'http://127.0.0.1:18091', PG_URL: 'jdbc:postgresql://127.0.0.1:15435/clock' }
+        working-directory: pg-powersync/clients/kotlin
+        run: |
+          set -euo pipefail
+          bin=build/install/clock-client/bin/clock-client
+          $bin restart-write "$RUNNER_TEMP/restart" || true          # halts the JVM on purpose
+          $bin restart-sync "$RUNNER_TEMP/restart"
+          $bin reassign-crash "$RUNNER_TEMP/reassign" || true
+          $bin reassign-resume "$RUNNER_TEMP/reassign"
+          $bin reassign-crash-enrolling "$RUNNER_TEMP/reassign2" || true
+          $bin reassign-resume-enrolling "$RUNNER_TEMP/reassign2"
+      - name: Location demo (tenant/location isolation, guarded switch)
+        env: { API_URL: 'http://127.0.0.1:18081', POWERSYNC_URL: 'http://127.0.0.1:18091', PG_URL: 'jdbc:postgresql://127.0.0.1:15435/clock' }
+        working-directory: pg-powersync/clients/kotlin
+        run: build/install/clock-client/bin/clock-client location-demo
+      - name: Stack logs
+        if: failure()
+        run: $COMPOSE logs --no-color
+
+  # 6. Swift package on macOS: resolve powersync-swift, compile, run the pure unit tests.
+  swift:
+    runs-on: macos-14
+    timeout-minutes: 30
+    defaults: { run: { working-directory: pg-powersync/clients/swift } }
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: swift --version && xcodebuild -version
+      - name: Resolve and build
+        run: swift build -v
+      - name: Unit tests (payload JSON, acknowledgement contract, gated sender, sync gate, locks, enrollment journal)
+        run: swift test -v

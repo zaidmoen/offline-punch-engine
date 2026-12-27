@@ -187,6 +187,23 @@ class DeviceReassignment(
         }
     }
 
+    /**
+     * R3: adopt a scope the SERVER already assigned (state SCOPE_CHANGED: the stored, server-issued token names it).
+     * Needs no network when the queue is empty: begin() + complete() with the stored tokens. Queued punches keep their
+     * capture scope and must upload first (they are preserved for review as SCOPE_MISMATCH), so with a non-empty
+     * queue this fails with PENDING_UPLOADS and changes nothing. Never invoked implicitly: punching under the new
+     * scope starts only after this explicit, completed transition.
+     */
+    suspend fun adoptServerScope(reconnect: suspend () -> Unit) {
+        val s = scopes.current() ?: throw ReassignmentBlocked("NOT_ENROLLED")
+        val resumable = s.state == ScopeState.SWITCHING && s.phase == SwitchPhase.DRAINING
+        if (s.state != ScopeState.SCOPE_CHANGED && !resumable) throw ReassignmentBlocked("NO_SERVER_SCOPE_CHANGE")
+        if (!tokensChanged(s)) throw ReassignmentBlocked("NO_SERVER_SCOPE_CHANGE")
+        requireDrained()          // before begin(): a non-empty queue leaves the state untouched
+        begin()
+        complete({ _ -> auth.currentTokens() ?: throw ReassignmentBlocked("NO_TOKENS") }, reconnect)
+    }
+
     /** After a restart (or any time): finish what needs no user input, report the state, and always reconnect. */
     suspend fun resume(reconnect: suspend () -> Unit): String? = transitions.withLock {
         try {

@@ -689,6 +689,23 @@ suspend fun phaseOneOneScenarios(dir: File, e: List<String>) {
         check(TransitionLocks.activeKeys() == 0, "lock registry empty afterwards (no leak)")
         "R finished in ${ms} ms while Q held its own lock; registry drained"
     }
+    scenario("28 initial enrollment survives a lost response and an application restart") {
+        // Invariant (R13): the retry after a lost response, from a NEW process instance, presents the same request id
+        // and recovers the identity the first attempt created; the enrollment code itself is never written to disk.
+        val code = enrollmentCode("tenant-a", "loc-a1")
+        val journalFile = File(dir, "tabletW-enrollment.json")
+        fun newAuth() = AuthClient(BackendApi(stub.url), FileTokenStore(File(dir, "tabletW-tokens.json")), FileEnrollmentJournal(journalFile))
+        stub.loseNextEnrollResponse = true
+        val lost = runCatching { newAuth().enroll(code, "tabletW") }.exceptionOrNull()
+        check(lost is clock.client.ApiException && lost.status == 504, "first response lost after commit ($lost)")
+        val journaled = FileEnrollmentJournal(journalFile).pendingRequestId()
+        check(journaled != null && !journalFile.readText().contains(code), "request id journaled; code not persisted")
+        val tokens = newAuth().enroll(code, "tabletW")                     // "after restart": a fresh AuthClient
+        check(tokens.scope.deviceId == stub.lostEnrollmentDeviceId, "recovered the identity the lost attempt created")
+        check(FileEnrollmentJournal(journalFile).pendingRequestId() == null, "journal cleared after tokens were stored")
+        check(runCatching { newAuth().enroll(code, "tabletW-again") }.isFailure, "code still single-use for a new attempt")
+        "lost response recovered across instances as ${tokens.scope.deviceId}"
+    }
     listOf(g, h, k, m, n, p, q, r).forEach { runCatching { it.db.disconnect(); it.db.close() } }
     stub.close()
 }

@@ -15,6 +15,9 @@ import java.net.URL
 class StubBackend(private val target: String) : AutoCloseable {
     @Volatile var impersonateLegacyServer = false
     @Volatile var uploadsSeen = 0
+    /** Forward the next enrollment to the real API (it commits), then answer 504: a lost response after commit. */
+    @Volatile var loseNextEnrollResponse = false
+    @Volatile var lostEnrollmentDeviceId: String? = null
     private val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
     val url get() = "http://127.0.0.1:${server.address.port}"
 
@@ -28,6 +31,11 @@ class StubBackend(private val target: String) : AutoCloseable {
                     JSONObject().put("op_id", ops.getJSONObject(it).optString("op_id")).put("status", "REJECTED").put("code", "INVALID_OP")
                 })
                 200 to JSONObject().put("results", results).put("server_time", "2026-12-27T00:00:00.000Z").toString().toByteArray()
+            } else if (loseNextEnrollResponse && ex.requestURI.path == "/v1/auth/enroll") {
+                loseNextEnrollResponse = false
+                val (_, committed) = forward(ex.requestMethod, ex.requestURI.toString(), ex.requestHeaders.mapValues { it.value.firstOrNull() }, body)
+                lostEnrollmentDeviceId = runCatching { JSONObject(String(committed)).getString("device_id") }.getOrNull()
+                504 to JSONObject().put("code", "simulated_lost_enrollment_response").toString().toByteArray()
             } else {
                 forward(ex.requestMethod, ex.requestURI.toString(), ex.requestHeaders.mapValues { it.value.firstOrNull() }, body)
             }

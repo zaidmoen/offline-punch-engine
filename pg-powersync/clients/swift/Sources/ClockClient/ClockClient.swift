@@ -101,19 +101,50 @@ public struct BackendApi: Sendable {
 }
 
 /// Proactive refresh 60 s before expiry; forced refresh after a 401; one refresh at a time (actor).
+/// R13: durable identity of the enrollment attempt in progress. Holds ONLY the client-generated request id, never the
+/// enrollment code. The id alone grants nothing (server: same code AND id, within the window, unused session).
+public protocol EnrollmentJournal: Sendable {
+    func pendingRequestId() -> String?
+    func begin(_ requestId: String)
+    func clear()
+}
+
+/// File-backed journal (app-private container); written atomically.
+public struct FileEnrollmentJournal: EnrollmentJournal {
+    let url: URL
+    public init(url: URL) { self.url = url }
+    public func pendingRequestId() -> String? {
+        guard let data = try? Data(contentsOf: url),
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
+        return (obj["request_id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+    }
+    public func begin(_ requestId: String) {
+        let data = (try? JSONSerialization.data(withJSONObject: ["request_id": requestId])) ?? Data()
+        try? data.write(to: url, options: .atomic)
+    }
+    public func clear() { try? FileManager.default.removeItem(at: url) }
+}
+
 public actor AuthClient {
     let api: BackendApi
     let store: TokenStore
-    public init(api: BackendApi, store: TokenStore) { self.api = api; self.store = store }
+    let journal: EnrollmentJournal?
+    public init(api: BackendApi, store: TokenStore, journal: EnrollmentJournal? = nil) { self.api = api; self.store = store; self.journal = journal }
 
-    /// Retry-safe (R4): resend the SAME requestId after a lost response to recover the identity it created.
-    /// Note: actor methods interleave at `await`, so callers must not run two enrollments concurrently (audit M2);
-    /// DeviceReassignment serializes its own calls.
+    /// Retry-safe (R4, R13): an explicit requestId (reassignment) is used as is; otherwise the journal's pending id is
+    /// reused, or a new one is journaled BEFORE sending and cleared only after the tokens are stored, so retries after a
+    /// lost response, a kill or a reboot recover the same identity. Without a journal the id is random per call.
+    /// Note: actor methods interleave at `await`; callers must not run two enrollments concurrently (audit M2).
     @discardableResult
-    public func enroll(code: String, label: String, requestId: String = UUID().uuidString.lowercased()) async throws -> Tokens {
+    public func enroll(code: String, label: String, requestId: String? = nil) async throws -> Tokens {
+        let rid: String
+        if let requestId { rid = requestId }
+        else if let pending = journal?.pendingRequestId() { rid = pending }
+        else { rid = UUID().uuidString.lowercased(); journal?.begin(rid) }
         let t = api.tokens(try await api.call("v1/auth/enroll", body: ["enrollment_code": code, "device_label": label,
-                                                                        "enrollment_request_id": requestId]))
+                                                                        "enrollment_request_id": rid]))
         store.save(t)
+        if requestId == nil { journal?.clear() }
         return t
     }
 

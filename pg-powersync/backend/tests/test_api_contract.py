@@ -89,3 +89,18 @@ def test_negotiated_protocol_is_echoed(client, settings, header, expected):
     body = upload(client, t, [op(capture={"tenant_id": "tenant-a", "location_id": "loc-a1"})], protocol=header).json()
     assert body["protocol"] == expected and body["server_protocol"] == 2
     assert body["results"][0]["status"] == ("QUARANTINED" if expected >= 2 else "REJECTED")
+
+
+def test_enrollment_request_id_recovers_over_http(client, settings):
+    """Invariant (R4): the HTTP contract carries enrollment_request_id; a retried request gets "replayed": true and
+    the same device; a malformed id is a 422, not a silent new enrollment. NOT RUN."""
+    code = client.post("/v1/admin/enrollment-codes", headers={"X-Admin-Key": settings.admin_api_key},
+                       json={"tenant_id": "tenant-a", "location_id": "loc-a1"}).json()["enrollment_code"]
+    body = {"enrollment_code": code, "device_label": "contract", "enrollment_request_id": str(uuid.uuid4())}
+    first = client.post("/v1/auth/enroll", json=body)
+    again = client.post("/v1/auth/enroll", json=body)
+    assert first.status_code == 201 and again.status_code == 201
+    assert again.json()["device_id"] == first.json()["device_id"] and again.json()["replayed"] is True
+    assert "replayed" not in first.json()
+    bad = client.post("/v1/auth/enroll", json={**body, "enrollment_request_id": "not-a-uuid"})
+    assert bad.status_code == 422

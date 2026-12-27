@@ -1,7 +1,7 @@
 # ADR-003: Recoverable enrollment without reusable codes
 
 **Status:** Accepted for Phase 1.1 (finding R4); eligibility revised in Phase 1.2 (R11) and extended to initial
-enrollment (R13). Implemented, NOT run.
+enrollment (R13); journal durability and original-code binding added in Phase 1.3 (R16, R17). Implemented, NOT run.
 Code: [auth.py](../../../pg-powersync/backend/clockapi/auth.py) `enroll` / `_recover_enrollment`. Schema:
 `enrollment_codes.request_id`.
 
@@ -99,3 +99,23 @@ WHERE s.previous_hash IS NULL AND NOT s.revoked AND d.created_at < now() - inter
 
 They can then revoke via `POST /v1/admin/tenants/{t}/devices/{d}/revoke`. Recording a session's first use would
 enable safe automation; that is deferred.
+
+## Journal durability and original-code binding (Phase 1.3, R16, R17)
+
+| Journal condition | Behaviour |
+|---|---|
+| missing | no attempt pending; a new id is journaled before sending |
+| corrupted (not JSON, no id, malformed fingerprint) | `CORRUPTED` / `.corrupted`: enrollment refused before sending. Operator decides via `abandonPendingEnrollment()`. |
+| unreadable | `UNREADABLE` / `.unreadable`: refused before sending |
+| durable write fails | `WRITE_FAILED` / `.writeFailed`: refused before sending (Kotlin: temp file, fsync, atomic move; Swift: `.atomic` write) |
+| cleanup fails after success | tokens stay stored; reported in `lastJournalCleanupError`. A leftover id is harmless: it is redeemable only with the already spent code. |
+
+**R17.** The entry also holds `code_fingerprint = SHA-256("requestId:code")`. A pending attempt presented with a
+different code is refused before sending (`EnrollmentCodeMismatch` / `.codeMismatch`), because sending it would consume
+the new code and orphan the first identity. The code itself is never written.
+
+The fingerprint does not reveal the code: the code is a single-use secret with roughly 144 bits of entropy, and the
+request id salts the hash. Entries without a fingerprint (written before R17) are accepted.
+
+The demo `Device.enroll()` keeps the code in memory for retries. After a restart with an attempt pending it requires
+the original code. Tests: Kotlin `EnrollmentJournalTest`, scenarios 28 and 29; Swift `EnrollmentJournalTests`.

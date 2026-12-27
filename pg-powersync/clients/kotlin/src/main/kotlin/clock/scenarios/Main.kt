@@ -382,7 +382,7 @@ suspend fun phaseOneScenarios(dir: File, a: Device, e: List<String>) {
         }
         c.network = true
         waitUntil("drained") { c.repo.pendingUploads() == 0L }
-        c.reassignment.complete({ c.auth.enroll(enrollmentCode("tenant-a", "loc-a2"), "tabletC") }, { c.connect() })
+        c.reassignment.complete({ rid -> c.auth.enroll(enrollmentCode("tenant-a", "loc-a2"), "tabletC", rid) }, { c.connect() })
         check(c.scopes.current()?.let { it.state == ScopeState.ACTIVE && it.locationId == "loc-a2" } == true, "new scope active")
         check(c.count("SELECT count(*) FROM rejected_uploads WHERE id='legacy-c'") == 1L, "historical local record kept (same tenant)")
         waitUntil("only loc-a2 data") { c.count("SELECT count(*) FROM employees WHERE location_id <> 'loc-a2'") == 0L && c.count("SELECT count(*) FROM employees") > 0L }
@@ -409,7 +409,7 @@ suspend fun phaseOneScenarios(dir: File, a: Device, e: List<String>) {
         check(d.scopes.current()?.state == ScopeState.SCOPE_CHANGED, "device stopped stamping the old scope")
         check(runCatching { d.repo.punch("e101", "CLOCK_OUT") }.exceptionOrNull() is PunchRefused, "punch refused until reassignment completes")
         d.reassignment.begin()
-        d.reassignment.complete({ d.auth.currentTokens()!! }, { d.connect() })
+        d.reassignment.complete({ _ -> d.auth.currentTokens()!! }, { d.connect() })
         check(d.scopes.current()?.locationId == "loc-a2", "loc-a2 active after the guarded switch")
         "e101 punch from loc-a1 preserved (SCOPE_MISMATCH), not booked at loc-a2; guarded switch completed"
     }
@@ -423,7 +423,7 @@ suspend fun phaseOneScenarios(dir: File, a: Device, e: List<String>) {
             tx.execute("INSERT INTO rejected_uploads(id, punch_id, op_id, code, payload) VALUES('legacy-f', 'p-f', 'o-f', 'INVALID_OP', '{}')")
         }
         f.reassignment.begin()
-        val blocked = runCatching { f.reassignment.complete({ f.auth.enroll(enrollmentCode("tenant-b", "loc-b1"), "tabletF") }, { f.connect() }) }.exceptionOrNull()
+        val blocked = runCatching { f.reassignment.complete({ rid -> f.auth.enroll(enrollmentCode("tenant-b", "loc-b1"), "tabletF", rid) }, { f.connect() }) }.exceptionOrNull()
         check(blocked is ReassignmentBlocked && blocked.reason == "UNEXPORTED_UNPRESERVED_RECORDS", "blocked before clearing ($blocked)")
         check(f.count("SELECT count(*) FROM rejected_uploads WHERE id='legacy-f'") == 1L, "record still on device")
         val exported = f.reassignment.exportUnpreserved()
@@ -459,7 +459,7 @@ suspend fun reassignResume(dir: File) {
         d.connect()
         waitUntil("drained after restart") { d.repo.pendingUploads() == 0L }
         check(serverPunches("tenant-a", listOf(id)) == 1, "queued punch committed in its capture scope")
-        d.reassignment.complete({ d.auth.enroll(enrollmentCode("tenant-a", "loc-a2"), "reassign") }, { d.connect() })
+        d.reassignment.complete({ rid -> d.auth.enroll(enrollmentCode("tenant-a", "loc-a2"), "reassign", rid) }, { d.connect() })
         check(d.scopes.current()?.locationId == "loc-a2", "switch completed after restart")
         "state + queue survived halt(0); drained, then switched to loc-a2"
     }

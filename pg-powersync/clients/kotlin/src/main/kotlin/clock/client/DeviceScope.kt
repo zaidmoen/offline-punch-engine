@@ -1,6 +1,10 @@
 package clock.client
 
 import com.powersync.PowerSyncDatabase
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
@@ -99,12 +103,21 @@ data class ReassignmentCheck(
 
 /**
  * Moves the device to another location (or tenant) without losing or misattributing punches.
+ * Full state machine and recovery matrix: docs/postgres-powersync/reassignment-state-machine.md.
  *
  *   begin()     ACTIVE|SCOPE_CHANGED -> SWITCHING/DRAINING. New punches are refused from this commit on.
  *   (online)    the SDK drains ps_crud as usual; every result is either committed or preserved before dequeue.
- *   complete()  requires ps_crud empty; obtains the new tokens; clears old synced data; activates the new scope.
- *   resume()    after a restart, continues from the persisted phase (or reports that begin() must be called again).
- *   abort()     only while DRAINING: back to ACTIVE (SCOPE_CHANGED if the stored token already has another scope).
+ *   complete()  DRAINING -> ENROLLING -> CLEARING -> ACTIVE: requires ps_crud empty; obtains the new tokens with a
+ *               persisted enrollment request id; clears old synced data; activates the new scope; reconnects.
+ *   resume()    after a restart: finishes whatever needs no user input, and ALWAYS reconnects.
+ *   abort()     while DRAINING, or ENROLLING before new tokens exist: back to ACTIVE (or SCOPE_CHANGED).
+ *
+ * Failure semantics (R1): any failure inside complete() leaves the persisted phase at the last committed step
+ * (ENROLLING keeps its request id, so a retry recovers a lost enrollment response) and reconnects the SDK with the
+ * identity currently stored: the old one before new tokens exist, the new one afterwards. The device is never left
+ * disconnected by a failed transition.
+ * Concurrency (R9): transitions run under a process-wide mutex and advance the phase with compare-and-set on the
+ * persisted row, so concurrent complete()/resume() calls (or two instances) cannot both perform a step.
  *
  * Same tenant: `disconnectAndClear(clearLocal = false)`; local-only tables (rejected records, device_meta) are kept.
  * Other tenant: everything is cleared (no tenant-A data may remain on a tenant-B device), so it requires that every
@@ -126,75 +139,93 @@ class DeviceReassignment(
     }
 
     suspend fun begin(): ReassignmentCheck {
-        db.writeTransaction { tx ->
-            val state = tx.getOptional("SELECT state FROM device_scope WHERE id = 'current'") { Box(it.getString(0)) }?.v
-                ?: throw ReassignmentBlocked("NOT_ENROLLED")
-            if (state == ScopeState.ACTIVE || state == ScopeState.SCOPE_CHANGED) {
-                tx.execute(
-                    "UPDATE device_scope SET state = ?, phase = ?, updated_at = ? WHERE id = 'current'",
-                    listOf(ScopeState.SWITCHING, SwitchPhase.DRAINING, now()),
-                )
-            } // already SWITCHING: idempotent
+        transitions.withLock {
+            db.writeTransaction { tx ->
+                val state = tx.getOptional("SELECT state FROM device_scope WHERE id = 'current'") { Box(it.getString(0)) }?.v
+                    ?: throw ReassignmentBlocked("NOT_ENROLLED")
+                if (state == ScopeState.ACTIVE || state == ScopeState.SCOPE_CHANGED) {
+                    tx.execute(
+                        "UPDATE device_scope SET state = ?, phase = ?, enroll_request_id = NULL, updated_at = ? WHERE id = 'current'",
+                        listOf(ScopeState.SWITCHING, SwitchPhase.DRAINING, now()),
+                    )
+                } // already SWITCHING: idempotent
+            }
         }
         return check()
     }
 
     /**
-     * @param obtainNewTokens returns and PERSISTS (via [AuthClient]) the tokens of the new scope, e.g.
-     *   `{ auth.enroll(code, label) }` for a new identity, or `{ auth.accessToken(forceRefresh = true); auth.currentTokens()!! }`
-     *   when the server already reassigned this device record.
-     * @param reconnect reconnects the SDK with the connector once the new scope is active.
+     * @param obtainNewTokens returns and PERSISTS (via [AuthClient]) the tokens of the new scope. It receives the
+     *   enrollment request id persisted for this reassignment; pass it on so a retry recovers a lost response:
+     *   `{ rid -> auth.enroll(code, label, rid) }`. When the server already reassigned this device record:
+     *   `{ _ -> auth.accessToken(forceRefresh = true); auth.currentTokens()!! }`.
+     * @param reconnect (re)connects the SDK with the connector; called after success AND after any failure.
      */
-    suspend fun complete(obtainNewTokens: suspend () -> Tokens, reconnect: suspend () -> Unit) {
-        var s = scopes.current() ?: throw ReassignmentBlocked("NOT_ENROLLED")
-        if (s.state != ScopeState.SWITCHING) throw ReassignmentBlocked("NOT_STARTED")
-        if (s.phase == SwitchPhase.DRAINING) {
-            requireDrained()
-            db.disconnect()      // no further uploads or downloads under the old token
-            requireDrained()     // nothing can enqueue meanwhile (punches are refused); re-check after disconnect
-            setPhase(SwitchPhase.ENROLLING)
-            obtainNewTokens()
-            setPhase(SwitchPhase.CLEARING)
-            s = scopes.current()!!
-        }
-        if (s.phase == SwitchPhase.ENROLLING) {   // restarted while obtaining tokens
-            if (!tokensChanged(s)) {
-                setPhase(SwitchPhase.DRAINING); throw ReassignmentBlocked("ENROLLMENT_NOT_COMPLETED")
+    suspend fun complete(obtainNewTokens: suspend (enrollmentRequestId: String) -> Tokens, reconnect: suspend () -> Unit) {
+        transitions.withLock {
+            val start = scopes.current() ?: throw ReassignmentBlocked("NOT_ENROLLED")
+            if (start.state != ScopeState.SWITCHING) throw ReassignmentBlocked("NOT_STARTED")
+            try {
+                if (start.phase == SwitchPhase.DRAINING || (start.phase == SwitchPhase.ENROLLING && !tokensChanged(start))) {
+                    requireDrained()
+                    db.disconnect()      // no further uploads or downloads under the old token
+                    requireDrained()     // nothing can enqueue meanwhile (punches are refused); re-check after disconnect
+                    val rid = ensureRequestId()
+                    if (start.phase == SwitchPhase.DRAINING) advance(SwitchPhase.DRAINING, SwitchPhase.ENROLLING)
+                    obtainNewTokens(rid) // retried with the SAME id after a crash or lost response
+                    if (!tokensChanged(start)) throw ReassignmentBlocked("ENROLLMENT_RETURNED_SAME_IDENTITY")
+                    advance(SwitchPhase.ENROLLING, SwitchPhase.CLEARING)
+                } else if (start.phase == SwitchPhase.ENROLLING) {   // new tokens were stored before a crash
+                    advance(SwitchPhase.ENROLLING, SwitchPhase.CLEARING)
+                }
+                clearAndActivate(scopes.current() ?: start)
+            } catch (e: Throwable) {
+                reconnectQuietly(reconnect)      // never leave sync disconnected after a failed step
+                throw e
             }
-            setPhase(SwitchPhase.CLEARING)
+            reconnect()  // state is ACTIVE here; if this throws, the app's normal connect() recovers
         }
-        clearAndActivate(s)
-        reconnect()
     }
 
-    /** After a restart: finish a reassignment whose new tokens are already stored. Returns the resulting state. */
-    suspend fun resume(reconnect: suspend () -> Unit): String? {
-        val s = scopes.current()
-        if (s == null) {                       // a cross-tenant clear finished but activation did not
-            scopes.initializeIfMissing(auth.currentTokens())
-            return scopes.current()?.state
+    /** After a restart (or any time): finish what needs no user input, report the state, and always reconnect. */
+    suspend fun resume(reconnect: suspend () -> Unit): String? = transitions.withLock {
+        try {
+            val s = scopes.current()
+            when {
+                s == null -> scopes.initializeIfMissing(auth.currentTokens())   // cross-tenant clear done, activation not
+                s.state != ScopeState.SWITCHING -> Unit
+                s.phase == SwitchPhase.CLEARING -> clearAndActivate(s)
+                s.phase == SwitchPhase.ENROLLING && tokensChanged(s) -> {
+                    advance(SwitchPhase.ENROLLING, SwitchPhase.CLEARING); clearAndActivate(scopes.current() ?: s)
+                }
+                else -> Unit  // DRAINING, or ENROLLING without new tokens: needs network / the enrollment code
+            }
+        } catch (e: ReassignmentBlocked) {
+            // e.g. UNEXPORTED_UNPRESERVED_RECORDS: the state stays CLEARING; status() tells the app what to do
+        } finally {
+            reconnectQuietly(reconnect)
         }
-        if (s.state != ScopeState.SWITCHING) return s.state
-        when (s.phase) {
-            SwitchPhase.ENROLLING -> if (tokensChanged(s)) { setPhase(SwitchPhase.CLEARING); clearAndActivate(s); reconnect() }
-                                     else setPhase(SwitchPhase.DRAINING)
-            SwitchPhase.CLEARING -> { clearAndActivate(s); reconnect() }
-        }
-        return scopes.current()?.state       // DRAINING stays: the app shows "reassignment in progress"
+        scopes.current()?.state
     }
 
     suspend fun abort() {
-        val tokenScope = auth.currentTokens()?.scope
-        db.writeTransaction { tx ->
-            val row = tx.getOptional("SELECT tenant_id, location_id, state, phase FROM device_scope WHERE id = 'current'") {
-                listOf(it.getString(0), it.getString(1), it.getString(2), it.getString(3))
-            } ?: return@writeTransaction
-            if (row[2] != ScopeState.SWITCHING || row[3] != SwitchPhase.DRAINING) throw ReassignmentBlocked("CANNOT_ABORT_${row[3]}")
-            val same = tokenScope == null || (tokenScope.tenantId == row[0] && tokenScope.locationId == row[1])
-            tx.execute(
-                "UPDATE device_scope SET state = ?, phase = NULL, updated_at = ? WHERE id = 'current'",
-                listOf(if (same) ScopeState.ACTIVE else ScopeState.SCOPE_CHANGED, now()),
-            )
+        transitions.withLock {
+            val tokenScope = auth.currentTokens()?.scope
+            db.writeTransaction { tx ->
+                val row = tx.getOptional("SELECT tenant_id, location_id, device_id, state, phase FROM device_scope WHERE id = 'current'") {
+                    listOf(it.getString(0), it.getString(1), it.getString(2), it.getString(3), it.getString(4))
+                } ?: return@writeTransaction
+                val newIdentity = tokenScope != null &&
+                    (tokenScope.tenantId != row[0] || tokenScope.locationId != row[1] || tokenScope.deviceId != row[2])
+                val abortable = row[3] == ScopeState.SWITCHING &&
+                    (row[4] == SwitchPhase.DRAINING || (row[4] == SwitchPhase.ENROLLING && !newIdentity))
+                if (!abortable) throw ReassignmentBlocked("CANNOT_ABORT_${row[4]}")
+                val sameScope = tokenScope == null || (tokenScope.tenantId == row[0] && tokenScope.locationId == row[1])
+                tx.execute(
+                    "UPDATE device_scope SET state = ?, phase = NULL, enroll_request_id = NULL, updated_at = ? WHERE id = 'current'",
+                    listOf(if (sameScope) ScopeState.ACTIVE else ScopeState.SCOPE_CHANGED, now()),
+                )
+            }
         }
     }
 
@@ -220,15 +251,32 @@ class DeviceReassignment(
         if (pending > 0) throw ReassignmentBlocked("PENDING_UPLOADS", pending)
     }
 
-    private suspend fun setPhase(phase: String) {
-        db.writeTransaction { tx ->
-            tx.execute("UPDATE device_scope SET phase = ?, updated_at = ? WHERE id = 'current'", listOf(phase, now()))
+    /** Compare-and-set on the persisted phase: exactly one caller performs each step. */
+    private suspend fun advance(from: String, to: String) {
+        val changed = db.writeTransaction { tx ->
+            tx.execute(
+                "UPDATE device_scope SET phase = ?, updated_at = ? WHERE id = 'current' AND state = ? AND phase = ?",
+                listOf(to, now(), ScopeState.SWITCHING, from),
+            )
         }
+        if (changed != 1L) throw ReassignmentBlocked("CONCURRENT_TRANSITION")
+    }
+
+    /** One enrollment request id per reassignment, persisted before the first attempt and reused by every retry. */
+    private suspend fun ensureRequestId(): String = db.writeTransaction { tx ->
+        tx.getOptional("SELECT enroll_request_id FROM device_scope WHERE id = 'current'") { Box(it.getString(0)) }?.v
+            ?: java.util.UUID.randomUUID().toString().also {
+                tx.execute("UPDATE device_scope SET enroll_request_id = ?, updated_at = ? WHERE id = 'current'", listOf(it, now()))
+            }
     }
 
     private fun tokensChanged(s: DeviceScope): Boolean {
         val t = auth.currentTokens()?.scope ?: return false
         return t.tenantId != s.tenantId || t.locationId != s.locationId || t.deviceId != s.deviceId
+    }
+
+    private suspend fun reconnectQuietly(reconnect: suspend () -> Unit) {
+        withContext(NonCancellable) { runCatching { reconnect() } }
     }
 
     private suspend fun clearAndActivate(old: DeviceScope) {
@@ -242,7 +290,7 @@ class DeviceReassignment(
         // Same tenant keeps local-only tables (including device_scope, still SWITCHING/CLEARING: a crash here resumes).
         // Other tenant also clears device_scope; a crash before the insert below is resumed by initializeIfMissing.
         db.disconnectAndClear(clearLocal = !sameTenant)
-        db.writeTransaction { tx ->
+        db.writeTransaction { tx ->   // idempotent: re-running after a crash yields the same single ACTIVE row
             tx.execute("DELETE FROM device_scope WHERE id = 'current'")
             tx.execute(
                 "INSERT INTO device_scope(id, tenant_id, location_id, device_id, state, updated_at) VALUES('current', ?, ?, ?, ?, ?)",
@@ -255,5 +303,7 @@ class DeviceReassignment(
 
     private companion object {
         const val UNPRESERVED_COUNT = "SELECT count(*) FROM rejected_uploads WHERE coalesce(server_preserved, 0) = 0"
+        /** Process-wide: every DeviceReassignment instance over any database serializes its transitions. */
+        val transitions = Mutex()
     }
 }

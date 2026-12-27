@@ -54,5 +54,7 @@ val clockSchema = Schema(
     // Punches are recorded only while state = ACTIVE; the check runs inside the punch's own write transaction.
     Table(name = "device_scope", columns = listOf(Column.text("tenant_id"), Column.text("location_id"),
         Column.text("device_id"), Column.text("state"), Column.text("phase"), Column.text("observed_tenant_id"),
-        Column.text("observed_location_id"), Column.text("updated_at")), localOnly = true),
+        Column.text("observed_location_id"), Column.text("updated_at"),
+        // Persisted before the first enrollment attempt of a reassignment and reused by every retry (R4/R9).
+        Column.text("enroll_request_id")), localOnly = true),
 )

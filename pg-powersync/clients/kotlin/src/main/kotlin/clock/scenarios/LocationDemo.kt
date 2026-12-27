@@ -228,7 +228,7 @@ suspend fun locationDemo() {
     val keptBefore = a.count("SELECT count(*) FROM rejected_uploads")
     val pre = a.reassignment.begin()
     verify(pre.pendingUploads == 0L, "precondition checked by the library: A's upload queue is empty")
-    a.reassignment.complete({ a.auth.enroll(enrollmentCode("acme", "2"), "deviceA") }, { a.connect() })  // production: TeamHub login -> location-2 token
+    a.reassignment.complete({ rid -> a.auth.enroll(enrollmentCode("acme", "2"), "deviceA", rid) }, { a.connect() })  // production: TeamHub login -> location-2 token
     val left = listOf("employees", "locations", "punches", "actual_clocks", "forecast_clocks", "clock_conflicts")
         .associateWith { a.count("SELECT count(*) FROM $it") }
     println("  after the guarded switch: synced tables $left ; ps_crud=${a.repo.pendingUploads()} ; rejected_uploads kept=${a.count("SELECT count(*) FROM rejected_uploads")}")

@@ -9,5 +9,9 @@ let package = Package(
     platforms: [.iOS(.v15), .macOS(.v12)],
     products: [.library(name: "ClockClient", targets: ["ClockClient"])],
     dependencies: [.package(url: "https://github.com/powersync-ja/powersync-swift", from: "1.0.0")],
-    targets: [.target(name: "ClockClient", dependencies: [.product(name: "PowerSync", package: "powersync-swift")])]
+    targets: [
+        .target(name: "ClockClient", dependencies: [.product(name: "PowerSync", package: "powersync-swift")]),
+        // Pure unit tests (no stack, no SDK calls): payload serialization and the acknowledgement contract. NOT RUN.
+        .testTarget(name: "ClockClientTests", dependencies: ["ClockClient"]),
+    ]
 )

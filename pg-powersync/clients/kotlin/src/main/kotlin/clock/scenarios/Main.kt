@@ -49,7 +49,7 @@ import kotlin.system.exitProcess
  *   clock-client reassign-crash-enrolling <dir>  phase 1: halt right after the new tokens were persisted
  *   clock-client reassign-resume-enrolling <dir> phase 2: resume() finishes the switch
  *
- * Scenarios 13-19 (Phase 1), 20-25 (Phase 1.1) and 26-28 plus the extended 18 (Phase 1.2) are NOT RUN.
+ * Scenarios 13-19 (Phase 1), 20-25 (Phase 1.1), 26-28 plus the extended 18 (Phase 1.2) and 29 (Phase 1.3) are NOT RUN.
  *
  * Prints PASS / FAIL / SKIP / OBSERVED per scenario; exit code 1 if anything FAILED.
  */
@@ -715,13 +715,35 @@ suspend fun phaseOneOneScenarios(dir: File, e: List<String>) {
         stub.loseNextEnrollResponse = true
         val lost = runCatching { newAuth().enroll(code, "tabletW") }.exceptionOrNull()
         check(lost is clock.client.ApiException && lost.status == 504, "first response lost after commit ($lost)")
-        val journaled = FileEnrollmentJournal(journalFile).pendingRequestId()
-        check(journaled != null && !journalFile.readText().contains(code), "request id journaled; code not persisted")
+        val journaled = FileEnrollmentJournal(journalFile).pending()
+        check(journaled != null && journaled.codeFingerprint != null && !journalFile.readText().contains(code),
+            "request id + code fingerprint journaled; code not persisted")
+        check(runCatching { newAuth().enroll(enrollmentCode("tenant-a", "loc-a1"), "tabletW") }.exceptionOrNull() is clock.client.EnrollmentCodeMismatch,
+            "R17: a different code is refused before transmission")
         val tokens = newAuth().enroll(code, "tabletW")                     // "after restart": a fresh AuthClient
         check(tokens.scope.deviceId == stub.lostEnrollmentDeviceId, "recovered the identity the lost attempt created")
         check(FileEnrollmentJournal(journalFile).pendingRequestId() == null, "journal cleared after tokens were stored")
         check(runCatching { newAuth().enroll(code, "tabletW-again") }.isFailure, "code still single-use for a new attempt")
         "lost response recovered across instances as ${tokens.scope.deviceId}"
+    }
+
+    scenario("29 demo enrollment workflow follows the recovery contract across a restart") {
+        // Invariant (R17): the normal Device.enroll() path keeps the request id durable and the code in memory only;
+        // after a restart with an attempt pending it requires the ORIGINAL code instead of minting a new one.
+        val code = enrollmentCode("tenant-a", "loc-a1")
+        stub.loseNextEnrollResponse = true
+        val first = Device("tabletW2", "tenant-a", "loc-a1", dir, apiUrl = stub.url)
+        check(runCatching { first.enroll(code) }.isFailure, "first attempt: response lost after commit")
+        runCatching { first.db.close() }
+        val restarted = Device("tabletW2", "tenant-a", "loc-a1", dir, apiUrl = stub.url)   // same files, new process state
+        check(runCatching { restarted.enroll() }.exceptionOrNull() is IllegalStateException, "no silent new code for a pending attempt")
+        check(runCatching { restarted.enroll(enrollmentCode("tenant-a", "loc-a1")) }.exceptionOrNull() is clock.client.EnrollmentCodeMismatch,
+            "a different code is refused before transmission")
+        restarted.enroll(code)                                                              // operator re-enters the original code
+        check(restarted.deviceId() == stub.lostEnrollmentDeviceId, "recovered the identity of the lost attempt")
+        check(restarted.scopes.current()?.state == ScopeState.ACTIVE, "scope initialized after recovery")
+        runCatching { restarted.db.close() }
+        "restart required the original code; recovered ${stub.lostEnrollmentDeviceId}"
     }
     listOf(g, h, k, m, n, p, q, r).forEach { runCatching { it.db.disconnect(); it.db.close() } }
     stub.close()

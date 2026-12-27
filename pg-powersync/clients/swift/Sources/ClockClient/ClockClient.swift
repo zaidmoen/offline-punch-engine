@@ -362,7 +362,7 @@ public struct DeviceReassignment {
             guard let start = try await scopes.current() else { throw ClockError.reassignmentBlocked("NOT_ENROLLED", 0) }
             guard start.state == ScopeState.switching else { throw ClockError.reassignmentBlocked("NOT_STARTED", 0) }
             do {
-                let unchanged = try await !tokensChanged(start)
+                let unchanged = !(try await tokensChanged(start))
                 if start.phase == ScopeState.draining || (start.phase == ScopeState.enrolling && unchanged) {
                     try await requireDrained()
                     try await db.disconnect()
@@ -382,6 +382,22 @@ public struct DeviceReassignment {
             }
             try await reconnect()
         }
+    }
+
+    /// R3: explicitly adopt a scope the SERVER already assigned (SCOPE_CHANGED: the stored, server-issued token names
+    /// it). With an empty queue this needs no network; with queued punches it refuses before changing any state.
+    public func adoptServerScope(reconnect: () async throws -> Void) async throws {
+        guard let s = try await scopes.current() else { throw ClockError.reassignmentBlocked("NOT_ENROLLED", 0) }
+        let resumable = s.state == ScopeState.switching && s.phase == ScopeState.draining
+        guard s.state == ScopeState.scopeChanged || resumable, try await tokensChanged(s) else {
+            throw ClockError.reassignmentBlocked("NO_SERVER_SCOPE_CHANGE", 0)
+        }
+        try await requireDrained()
+        try await begin()
+        try await complete(obtainNewTokens: { _ in
+            guard let t = await auth.currentTokens() else { throw ClockError.reassignmentBlocked("NO_TOKENS", 0) }
+            return t
+        }, reconnect: reconnect)
     }
 
     /// Finishes what needs no user input and ALWAYS reconnects.
@@ -488,5 +504,66 @@ public struct DeviceReassignment {
             _ = try tx.execute(sql: "INSERT INTO device_scope(id, tenant_id, location_id, device_id, state, updated_at) VALUES('current', ?, ?, ?, ?, ?)",
                                parameters: [target.tenantId, target.locationId, target.deviceId, ScopeState.active, nowISO()])
         }
+    }
+}
+
+// MARK: - Explicit device availability (R3), same rules as clients/kotlin/.../DeviceStatus.kt
+
+public enum RequiredAction {
+    public static let none = "NONE", enroll = "ENROLL", connectToUpload = "CONNECT_TO_UPLOAD", adoptServerScope = "ADOPT_SERVER_SCOPE"
+    public static let completeReassignment = "COMPLETE_REASSIGNMENT", retryEnrollment = "RETRY_ENROLLMENT"
+    public static let exportUnpreservedRecords = "EXPORT_UNPRESERVED_RECORDS", restoreCompatibleBackend = "RESTORE_COMPATIBLE_BACKEND"
+    public static let investigateBackendResponses = "INVESTIGATE_BACKEND_RESPONSES"
+}
+
+public struct DeviceStatus: Sendable {
+    public let canRecordPunches: Bool
+    public let scopeState: String?, phase: String?
+    public let observedTenantId: String?, observedLocationId: String?
+    public let pendingUploads: Int64, unexportedUnpreservedRecords: Int64
+    public let upload: UploadHealth
+    public let requiredAction: String, reason: String
+}
+
+public struct DeviceStatusReporter: Sendable {
+    let db: PowerSyncDatabaseProtocol
+    public init(db: PowerSyncDatabaseProtocol) { self.db = db }
+
+    /// Punches are recorded only while ACTIVE; upload problems never block recording (punches queue).
+    public func status() async throws -> DeviceStatus {
+        let row = try await db.getOptional(sql: "SELECT state, phase, observed_tenant_id, observed_location_id FROM device_scope WHERE id = 'current'",
+                                           parameters: []) { c in
+            [try c.getStringOptional(index: 0), try c.getStringOptional(index: 1), try c.getStringOptional(index: 2), try c.getStringOptional(index: 3)]
+        }
+        let pending = try await db.get(sql: "SELECT count(*) FROM ps_crud", parameters: []) { try $0.getInt64(index: 0) }
+        let unexported = try await db.get(sql: "SELECT count(*) FROM rejected_uploads WHERE coalesce(server_preserved, 0) = 0 AND exported_at IS NULL",
+                                          parameters: []) { try $0.getInt64(index: 0) }
+        let upload = try await UploadHealthStore.current(db)
+        let state = row?[0] ?? nil, phase = row?[1] ?? nil
+        let observed = "\((row?[2] ?? nil) ?? "?")/\((row?[3] ?? nil) ?? "?")"
+        let (action, reason): (String, String)
+        switch (state, phase) {
+        case (nil, _): (action, reason) = (RequiredAction.enroll, "No device identity: enroll this device.")
+        case (ScopeState.scopeChanged?, _) where pending > 0:
+            (action, reason) = (RequiredAction.connectToUpload, "Device reassigned to \(observed); \(pending) queued punch(es) must upload first. Punching is paused.")
+        case (ScopeState.scopeChanged?, _):
+            (action, reason) = (RequiredAction.adoptServerScope, "Device reassigned to \(observed); adopt the new scope to resume punching.")
+        case (ScopeState.switching?, ScopeState.draining?) where pending > 0:
+            (action, reason) = (RequiredAction.connectToUpload, "Reassignment in progress; \(pending) queued punch(es) must upload first.")
+        case (ScopeState.switching?, ScopeState.enrolling?):
+            (action, reason) = (RequiredAction.retryEnrollment, "Enrollment did not complete; retry with the same code when online.")
+        case (ScopeState.switching?, ScopeState.clearing?) where unexported > 0:
+            (action, reason) = (RequiredAction.exportUnpreservedRecords, "\(unexported) record(s) exist only on this device; export them first.")
+        case (ScopeState.switching?, _): (action, reason) = (RequiredAction.completeReassignment, "Reassignment in progress; complete it.")
+        default:
+            if upload.state == UploadState.incompatibleBackend {
+                (action, reason) = (RequiredAction.restoreCompatibleBackend, "Uploads paused, punches kept: \(upload.detail ?? "")")
+            } else if upload.state == UploadState.malformedAcknowledgement {
+                (action, reason) = (RequiredAction.investigateBackendResponses, "Uploads paused, punches kept: \(upload.detail ?? "")")
+            } else { (action, reason) = (RequiredAction.none, "OK") }
+        }
+        return DeviceStatus(canRecordPunches: state == ScopeState.active, scopeState: state, phase: phase,
+                            observedTenantId: row?[2] ?? nil, observedLocationId: row?[3] ?? nil, pendingUploads: pending,
+                            unexportedUnpreservedRecords: unexported, upload: upload, requiredAction: action, reason: reason)
     }
 }

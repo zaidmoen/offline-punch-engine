@@ -31,6 +31,8 @@ public let clockSchema = Schema(tables: [
                                               .text("capture_location_id"), .text("recorded_at"), .text("exported_at")], localOnly: true),
     // Single row id='current': why uploads are stalled (UploadHealthStore). OK when absent.
     Table(name: "upload_health", columns: [.text("state"), .text("detail"), .text("since"), .text("updated_at")], localOnly: true),
+    // Single row id='current': outcome of the library's own reconnect attempts (RecoveryStatusStore).
+    Table(name: "recovery_status", columns: [.text("state"), .text("step"), .text("error"), .text("reconnect_error"), .text("updated_at")], localOnly: true),
     // Single row id='current': scope stamped on new punches + reassignment state (same as the Kotlin client).
     Table(name: "device_scope", columns: [.text("tenant_id"), .text("location_id"), .text("device_id"), .text("state"),
                                           .text("phase"), .text("observed_tenant_id"), .text("observed_location_id"),
@@ -146,9 +148,11 @@ public final class ClockConnector: PowerSyncBackendConnector {
         super.init()
     }
 
+    /// R10: every connection and credential refresh passes the sync gate, before and after a network refresh.
     public override func fetchCredentials() async throws -> PowerSyncCredentials? {
+        if let t = await auth.currentTokens() { try await scopes.requireSyncAllowed(t) }
         let token = try await auth.accessToken()
-        if let t = await auth.currentTokens() { try await scopes.observeToken(t) }
+        if let t = await auth.currentTokens() { try await scopes.observeToken(t); try await scopes.requireSyncAllowed(t) }
         return PowerSyncCredentials(endpoint: powerSyncURL, token: token)
     }
 
@@ -157,6 +161,7 @@ public final class ClockConnector: PowerSyncBackendConnector {
     /// copy), and finally dequeue. Anything invalid keeps the whole batch queued and is recorded in upload_health.
     public override func uploadData(database: PowerSyncDatabaseProtocol) async throws {
         guard let batch = try await database.getCrudBatch(limit: 50) else { return }
+        if let t = await auth.currentTokens() { try await scopes.requireSyncAllowed(t) }   // R10
         let uploadable = batch.crud.filter { $0.table == "punches" && $0.op == .put }
         let unsupported = batch.crud.filter { !($0.table == "punches" && $0.op == .put) }
         if !uploadable.isEmpty {
@@ -377,10 +382,10 @@ public struct DeviceReassignment {
                 }
                 try await clearAndActivate(try await scopes.current() ?? start)
             } catch {
-                try? await reconnect()      // never leave sync disconnected after a failed step
+                try await reconnectAfterFailure(reconnect, step: "complete", original: error)
                 throw error
             }
-            try await reconnect()
+            try await reconnectAfterSuccess(reconnect, step: "complete")
         }
     }
 
@@ -416,12 +421,16 @@ public struct DeviceReassignment {
                 } else {
                     try await scopes.initializeIfMissing(await auth.currentTokens())
                 }
-            } catch ClockError.reassignmentBlocked {
+            } catch let blocked as ClockError {
+                guard case .reassignmentBlocked = blocked else {
+                    try await reconnectAfterFailure(reconnect, step: "resume", original: blocked); throw blocked
+                }
                 // e.g. UNEXPORTED_UNPRESERVED_RECORDS: stays CLEARING; DeviceStatusReporter says what to do
+                try await RecoveryStatusStore.record(db, RecoveryState.transitionFailed, step: "resume", error: blocked)
             } catch {
-                try? await reconnect(); throw error
+                try await reconnectAfterFailure(reconnect, step: "resume", original: error); throw error
             }
-            try? await reconnect()
+            try await reconnectAfterSuccess(reconnect, step: "resume")
             return try await scopes.current()?.state
         }
     }
@@ -458,6 +467,36 @@ public struct DeviceReassignment {
     public func markExported(_ ids: [String]) async throws {
         _ = try await db.writeTransaction { tx in
             for id in ids { _ = try tx.execute(sql: "UPDATE rejected_uploads SET exported_at = ? WHERE id = ? AND exported_at IS NULL", parameters: [nowISO(), id]) }
+        }
+    }
+
+    /// After a failed step: record the original failure; skip reconnect when the sync gate refuses (R10); otherwise
+    /// reconnect and record a reconnect failure next to the original (R14). The caller rethrows the original.
+    private func reconnectAfterFailure(_ reconnect: () async throws -> Void, step: String, original: Error) async throws {
+        try await RecoveryStatusStore.record(db, RecoveryState.transitionFailed, step: step, error: original)
+        guard try await scopes.syncAllowed(await auth.currentTokens()) else {
+            try await RecoveryStatusStore.record(db, RecoveryState.reconnectDeferred, step: step, error: original)
+            return
+        }
+        do { try await reconnect() } catch {
+            try await RecoveryStatusStore.record(db, RecoveryState.reconnectFailed, step: step, error: original, reconnectError: error)
+        }
+    }
+
+    /// After a successful step: reconnect if allowed and record OK, RECONNECT_DEFERRED, or RECONNECT_FAILED (thrown).
+    private func reconnectAfterSuccess(_ reconnect: () async throws -> Void, step: String) async throws {
+        guard try await scopes.syncAllowed(await auth.currentTokens()) else {
+            try await RecoveryStatusStore.record(db, RecoveryState.reconnectDeferred, step: step,
+                                                 error: TenantTransitionIncomplete(persistedTenant: try await scopes.current()?.tenantId ?? "?",
+                                                                                   tokenTenant: await auth.currentTokens()?.scope?.tenantId ?? "?"))
+            return
+        }
+        do {
+            try await reconnect()
+            try await RecoveryStatusStore.record(db, RecoveryState.ok, step: step)
+        } catch {
+            try await RecoveryStatusStore.record(db, RecoveryState.reconnectFailed, step: step, reconnectError: error)
+            throw ReconnectFailed(step: step, underlying: String(describing: error))
         }
     }
 
@@ -514,6 +553,7 @@ public enum RequiredAction {
     public static let completeReassignment = "COMPLETE_REASSIGNMENT", retryEnrollment = "RETRY_ENROLLMENT"
     public static let exportUnpreservedRecords = "EXPORT_UNPRESERVED_RECORDS", restoreCompatibleBackend = "RESTORE_COMPATIBLE_BACKEND"
     public static let investigateBackendResponses = "INVESTIGATE_BACKEND_RESPONSES"
+    public static let retryReconnect = "RETRY_RECONNECT"
 }
 
 public struct DeviceStatus: Sendable {
@@ -522,6 +562,7 @@ public struct DeviceStatus: Sendable {
     public let observedTenantId: String?, observedLocationId: String?
     public let pendingUploads: Int64, unexportedUnpreservedRecords: Int64
     public let upload: UploadHealth
+    public let recovery: RecoveryStatus
     public let requiredAction: String, reason: String
 }
 
@@ -539,6 +580,7 @@ public struct DeviceStatusReporter: Sendable {
         let unexported = try await db.get(sql: "SELECT count(*) FROM rejected_uploads WHERE coalesce(server_preserved, 0) = 0 AND exported_at IS NULL",
                                           parameters: []) { try $0.getInt64(index: 0) }
         let upload = try await UploadHealthStore.current(db)
+        let recovery = try await RecoveryStatusStore.current(db)
         let state = row?[0] ?? nil, phase = row?[1] ?? nil
         let observed = "\((row?[2] ?? nil) ?? "?")/\((row?[3] ?? nil) ?? "?")"
         let (action, reason): (String, String)
@@ -556,7 +598,9 @@ public struct DeviceStatusReporter: Sendable {
             (action, reason) = (RequiredAction.exportUnpreservedRecords, "\(unexported) record(s) exist only on this device; export them first.")
         case (ScopeState.switching?, _): (action, reason) = (RequiredAction.completeReassignment, "Reassignment in progress; complete it.")
         default:
-            if upload.state == UploadState.incompatibleBackend {
+            if recovery.state == RecoveryState.reconnectFailed {
+                (action, reason) = (RequiredAction.retryReconnect, "Sync is not connected: \(recovery.reconnectError ?? "?") (after \(recovery.step ?? "?")). Call resume().")
+            } else if upload.state == UploadState.incompatibleBackend {
                 (action, reason) = (RequiredAction.restoreCompatibleBackend, "Uploads paused, punches kept: \(upload.detail ?? "")")
             } else if upload.state == UploadState.malformedAcknowledgement {
                 (action, reason) = (RequiredAction.investigateBackendResponses, "Uploads paused, punches kept: \(upload.detail ?? "")")
@@ -564,6 +608,6 @@ public struct DeviceStatusReporter: Sendable {
         }
         return DeviceStatus(canRecordPunches: state == ScopeState.active, scopeState: state, phase: phase,
                             observedTenantId: row?[2] ?? nil, observedLocationId: row?[3] ?? nil, pendingUploads: pending,
-                            unexportedUnpreservedRecords: unexported, upload: upload, requiredAction: action, reason: reason)
+                            unexportedUnpreservedRecords: unexported, upload: upload, recovery: recovery, requiredAction: action, reason: reason)
     }
 }

@@ -103,23 +103,66 @@ class FileTokenStore(private val file: File) : TokenStore {
  * Production Android/iOS: app-private storage (or the Keystore/Keychain-backed store next to the tokens).
  */
 interface EnrollmentJournal {
+    /** null = no attempt pending. Throws [EnrollmentJournalException] (CORRUPTED / UNREADABLE); never guesses. */
     fun pendingRequestId(): String?
+    /** Durable on return, or throws [EnrollmentJournalException] (WRITE_FAILED): the request must then not be sent. */
     fun begin(requestId: String)
+    /** Removes the entry; an absent entry is success. Throws [EnrollmentJournalException] (CLEANUP_FAILED). */
     fun clear()
 }
 
-/** JVM/demo journal: one small file, replaced atomically so a crash never leaves a half-written id. */
+/** R16: why the enrollment journal could not be used. A missing journal is NOT an error (no attempt pending). */
+object JournalProblem {
+    const val CORRUPTED = "CORRUPTED"          // present but not a valid entry: the pending id cannot be trusted
+    const val UNREADABLE = "UNREADABLE"        // present but cannot be read (I/O, permissions, not a file)
+    const val WRITE_FAILED = "WRITE_FAILED"    // the id could not be made durable: do not transmit
+    const val CLEANUP_FAILED = "CLEANUP_FAILED" // enrollment succeeded but the entry could not be removed
+}
+
+class EnrollmentJournalException(val kind: String, message: String, cause: Throwable? = null) : IOException("enrollment journal $kind: $message", cause)
+
+/**
+ * JVM/demo journal: one small file. Written to a temporary file, fsync'ed, then moved into place atomically, so a
+ * crash leaves either the previous entry or the new one, never a partial id. Errors are explicit (R16).
+ */
 class FileEnrollmentJournal(private val file: File) : EnrollmentJournal {
-    override fun pendingRequestId(): String? =
-        if (!file.exists()) null else runCatching { JSONObject(file.readText()).optString("request_id").ifEmpty { null } }.getOrNull()
+    override fun pendingRequestId(): String? {
+        if (!file.exists()) return null
+        val text = try {
+            file.readText()
+        } catch (e: IOException) {
+            throw EnrollmentJournalException(JournalProblem.UNREADABLE, "${file.path}: ${e.message}", e)
+        }
+        val id = try { JSONObject(text).opt("request_id") } catch (e: org.json.JSONException) {
+            throw EnrollmentJournalException(JournalProblem.CORRUPTED, "${file.path} is not valid JSON", e)
+        }
+        if (id !is String || id.isBlank()) throw EnrollmentJournalException(JournalProblem.CORRUPTED, "${file.path} has no request_id")
+        return id
+    }
 
     override fun begin(requestId: String) {
         val tmp = File(file.parentFile, file.name + ".tmp")
-        tmp.writeText(JSONObject().put("request_id", requestId).toString())
-        if (!tmp.renameTo(file)) { file.delete(); check(tmp.renameTo(file)) { "cannot persist enrollment journal" } }
+        try {
+            java.io.FileOutputStream(tmp).use { out ->
+                out.write(JSONObject().put("request_id", requestId).toString().toByteArray())
+                out.fd.sync()                                          // durable before it becomes visible
+            }
+            try {
+                java.nio.file.Files.move(tmp.toPath(), file.toPath(), java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+            } catch (e: java.nio.file.AtomicMoveNotSupportedException) {
+                java.nio.file.Files.move(tmp.toPath(), file.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+            }
+        } catch (e: Exception) {
+            tmp.delete()
+            throw EnrollmentJournalException(JournalProblem.WRITE_FAILED, "${file.path}: ${e.message}", e)
+        }
     }
 
-    override fun clear() { file.delete() }
+    override fun clear() {
+        if (!file.exists()) return
+        if (!file.delete()) throw EnrollmentJournalException(JournalProblem.CLEANUP_FAILED, "cannot delete ${file.path}")
+    }
 }
 
 /** Device revoked or session invalid: retrying cannot help; the app must re-enroll (sign in again). */
@@ -148,12 +191,29 @@ class AuthClient(
      * One enrollment at a time: serialized by the same lock as refresh.
      */
     fun enroll(code: String, label: String, requestId: String? = null): Tokens = synchronized(lock) {
-        val rid = requestId ?: journal?.pendingRequestId() ?: java.util.UUID.randomUUID().toString().also { journal?.begin(it) }
+        // R16: a corrupted/unreadable journal or a failed durable write throws BEFORE anything is transmitted.
+        val rid = requestId ?: journal?.let { j ->
+            j.pendingRequestId() ?: java.util.UUID.randomUUID().toString().also { j.begin(it) }
+        } ?: java.util.UUID.randomUUID().toString()
         val tokens = api.enroll(code, label, rid)
         store.save(tokens)
-        if (requestId == null) journal?.clear()
+        if (requestId == null && journal != null) {
+            // The enrollment succeeded and its tokens are stored; a leftover id is harmless (it is only ever
+            // redeemable together with this already-spent code), so a cleanup failure is reported, not thrown.
+            lastJournalCleanupError = try { journal.clear(); null } catch (e: EnrollmentJournalException) { e }
+        }
         tokens
     }
+
+    /** R16: set when the last successful enrollment could not remove its journal entry (harmless, observable). */
+    @Volatile var lastJournalCleanupError: EnrollmentJournalException? = null
+        private set
+
+    /**
+     * Explicit operator decision: drop a pending attempt, e.g. after [JournalProblem.CORRUPTED] or when the original
+     * code has expired and a new one was issued. The server may hold an unclaimed identity for it (ADR-003).
+     */
+    fun abandonPendingEnrollment() = synchronized(lock) { journal?.clear() }
 
     fun isEnrolled() = store.load() != null
 

@@ -13,6 +13,7 @@ class Settings:
     access_ttl_seconds: int
     refresh_ttl_seconds: int
     refresh_grace_seconds: int
+    enroll_replay_seconds: int               # window in which the SAME enrollment request may recover its response
     key_dir: str
     admin_api_key: str
     max_skew_seconds: int
@@ -43,6 +44,7 @@ class Settings:
             access_ttl_seconds=int(os.getenv("ACCESS_TOKEN_TTL_SECONDS", "600")),
             refresh_ttl_seconds=int(os.getenv("REFRESH_TOKEN_TTL_SECONDS", str(30 * 24 * 3600))),
             refresh_grace_seconds=int(os.getenv("REFRESH_GRACE_SECONDS", "60")),
+            enroll_replay_seconds=int(os.getenv("ENROLL_REPLAY_SECONDS", "600")),
             key_dir=os.getenv("JWT_KEY_DIR", ".local/keys"),
             admin_api_key=os.getenv("ADMIN_API_KEY", "local-admin-key-not-a-secret"),
             max_skew_seconds=int(os.getenv("MAX_CLOCK_SKEW_SECONDS", "300")),

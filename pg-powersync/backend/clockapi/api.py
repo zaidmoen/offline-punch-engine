@@ -26,6 +26,7 @@ import logging
 from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import Any
+from uuid import UUID
 
 import psycopg
 import psycopg_pool
@@ -70,6 +71,8 @@ class EnrollRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     enrollment_code: str = Field(min_length=8, max_length=128)
     device_label: str = Field(min_length=1, max_length=64)
+    # Client-generated, persisted before the first attempt; makes a lost response recoverable (R4). Optional.
+    enrollment_request_id: UUID | None = None
 
 
 class RefreshRequest(BaseModel):
@@ -157,7 +160,8 @@ def create_app(settings: Settings | None = None, db: Database | None = None, key
     # ------------------------------------------------------------------ auth
     @app.post("/v1/auth/enroll", status_code=201)
     def enroll(body: EnrollRequest):
-        device_id, tokens = auth.enroll(body.enrollment_code, body.device_label)
+        rid = str(body.enrollment_request_id) if body.enrollment_request_id else None
+        device_id, tokens = auth.enroll(body.enrollment_code, body.device_label, rid)
         return {"device_id": device_id, **tokens.as_dict()}
 
     @app.post("/v1/auth/refresh")

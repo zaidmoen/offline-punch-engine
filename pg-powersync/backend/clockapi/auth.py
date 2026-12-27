@@ -98,10 +98,14 @@ class TokenPair:
     refresh_token: str
     expires_in: int
     token_type: str = "Bearer"
+    replayed: bool = False      # enrollment recovered for the same request (R4); the earlier secret is now invalid
 
     def as_dict(self) -> dict:
-        return {"access_token": self.access_token, "refresh_token": self.refresh_token,
-                "expires_in": self.expires_in, "token_type": self.token_type}
+        out = {"access_token": self.access_token, "refresh_token": self.refresh_token,
+               "expires_in": self.expires_in, "token_type": self.token_type}
+        if self.replayed:
+            out["replayed"] = True
+        return out
 
 
 class AuthService:
@@ -121,17 +125,30 @@ class AuthService:
                          (_sha(code), tenant, location, self._ts() + timedelta(seconds=ttl_seconds)))
         return code
 
-    def enroll(self, code: str, device_label: str) -> tuple[str, TokenPair]:
+    def enroll(self, code: str, device_label: str, request_id: str | None = None) -> tuple[str, TokenPair]:
+        """Consume a single-use enrollment code.
+
+        R4: when the response to a committed enrollment is lost, the device retries with the SAME `request_id`
+        (client-generated, persisted before the first attempt). Within ENROLL_REPLAY_SECONDS, and only while that
+        session has never been refreshed, the retry gets the same device identity with a NEW refresh secret; the
+        secret of the lost response becomes useless. Any other request id, or no id, still gets enrollment_invalid:
+        the code is never reusable. Concurrent retries of one request serialize on the code row; the last response
+        wins and earlier refresh secrets are invalidated (clients enroll one request at a time).
+        """
         device_id = "dev_" + secrets.token_hex(8)
         sid, secret = secrets.token_hex(12), secrets.token_urlsafe(32)
         now = self._ts()
         with self.db.connection() as conn, conn.transaction():
             row = conn.execute(  # single use, enforced by the conditional UPDATE under a row lock
-                "UPDATE enrollment_codes SET used_at=%s, device_id=%s "
+                "UPDATE enrollment_codes SET used_at=%s, device_id=%s, request_id=%s "
                 "WHERE code_hash=%s AND used_at IS NULL AND expires_at >= %s RETURNING tenant_id, location_id",
-                (now, device_id, _sha(code), now)).fetchone()
+                (now, device_id, request_id, _sha(code), now)).fetchone()
             if not row:
-                raise Unauthorized("enrollment_invalid")
+                replay = self._recover_enrollment(conn, code, request_id, now, secret)
+                if replay is None:
+                    raise Unauthorized("enrollment_invalid")
+                rec_device, tenant, location, rec_sid = replay
+                return rec_device, self._tokens(rec_device, tenant, location, rec_sid, secret, replayed=True)
             conn.execute("INSERT INTO devices(id, tenant_id, location_id, label) VALUES (%s,%s,%s,%s)",
                          (device_id, row["tenant_id"], row["location_id"], device_label[:64]))
             conn.execute("INSERT INTO device_sessions(id, device_id, tenant_id, current_hash, rotated_at, expires_at) "
@@ -139,6 +156,24 @@ class AuthService:
                          (sid, device_id, row["tenant_id"], _sha(secret), now,
                           now + timedelta(seconds=self.s.refresh_ttl_seconds)))
         return device_id, self._tokens(device_id, row["tenant_id"], row["location_id"], sid, secret)
+
+    def _recover_enrollment(self, conn, code: str, request_id: str | None, now: datetime, secret: str):
+        """Same request, response lost: re-issue for the identity it created. None = not recoverable."""
+        if not request_id:
+            return None
+        prev = conn.execute("SELECT tenant_id, location_id, device_id, used_at, request_id FROM enrollment_codes "
+                            "WHERE code_hash=%s FOR UPDATE", (_sha(code),)).fetchone()
+        if (not prev or not prev["request_id"] or not prev["device_id"] or prev["used_at"] is None
+                or not hmac.compare_digest(prev["request_id"], request_id)
+                or (now - prev["used_at"]).total_seconds() > self.s.enroll_replay_seconds):
+            return None
+        s = conn.execute("SELECT s.id, s.revoked, s.previous_hash, d.status, d.tenant_id, d.location_id FROM device_sessions s "
+                         "JOIN devices d ON d.id = s.device_id WHERE s.device_id=%s FOR UPDATE OF s",
+                         (prev["device_id"],)).fetchone()
+        if not s or s["revoked"] or s["previous_hash"] is not None or s["status"] != "active":
+            return None   # revoked, or the tokens were already received and used: nothing was lost
+        conn.execute("UPDATE device_sessions SET current_hash=%s WHERE id=%s", (_sha(secret), s["id"]))
+        return prev["device_id"], s["tenant_id"], s["location_id"], s["id"]   # scope from the authoritative device row
 
     # ------------------------------------------------------------ refresh / revoke
     def refresh(self, refresh_token: str) -> TokenPair:
@@ -189,14 +224,15 @@ class AuthService:
                                 (tenant, device)).rowcount == 1
 
     # ------------------------------------------------------------ tokens
-    def _tokens(self, device_id: str, tenant: str, location: str, sid: str, secret: str) -> TokenPair:
+    def _tokens(self, device_id: str, tenant: str, location: str, sid: str, secret: str,
+                replayed: bool = False) -> TokenPair:
         now = int(self.now())
         kid, key = self.keys.signing
         claims = {"iss": self.s.issuer, "aud": self.s.audience, "sub": device_id, "iat": now, "nbf": now - 5,
                   "exp": now + self.s.access_ttl_seconds, "jti": secrets.token_hex(8), "sid": sid,
                   "tenant_id": tenant, "location_id": location}
         token = jwt.encode(claims, key, algorithm="RS256", headers={"kid": kid})
-        return TokenPair(token, f"{sid}.{secret}", self.s.access_ttl_seconds)
+        return TokenPair(token, f"{sid}.{secret}", self.s.access_ttl_seconds, replayed=replayed)
 
     def verify(self, token: str, check_revocation: bool = True) -> Identity:
         try:

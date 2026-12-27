@@ -151,12 +151,18 @@ public actor AuthClient {
     public func currentTokens() -> Tokens? { store.load() }
 
     public func accessToken(forceRefresh: Bool = false) async throws -> String {
+        try await credentials(forceRefresh: forceRefresh).accessToken
+    }
+
+    /// R15: the exact token pair whose access token the caller will transmit (stored, proactively refreshed or
+    /// force-refreshed). Callers gate THIS value, not a separate currentTokens() read.
+    public func credentials(forceRefresh: Bool = false) async throws -> Tokens {
         guard let current = store.load() else { throw ClockError.deviceUnauthorized("not_enrolled") }
-        if !forceRefresh && current.expiresAt - Date().timeIntervalSince1970 > 60 { return current.accessToken }
+        if !forceRefresh && current.expiresAt - Date().timeIntervalSince1970 > 60 { return current }
         do {
             let next = api.tokens(try await api.call("v1/auth/refresh", body: ["refresh_token": current.refreshToken]))
             store.save(next)
-            return next.accessToken
+            return next
         } catch ClockError.http(401, let code) {
             throw ClockError.deviceUnauthorized(code)   // revoked / reused: the user must sign in again
         }
@@ -181,10 +187,16 @@ public final class ClockConnector: PowerSyncBackendConnector {
 
     /// R10: every connection and credential refresh passes the sync gate, before and after a network refresh.
     public override func fetchCredentials() async throws -> PowerSyncCredentials? {
-        if let t = await auth.currentTokens() { try await scopes.requireSyncAllowed(t) }
-        let token = try await auth.accessToken()
-        if let t = await auth.currentTokens() { try await scopes.observeToken(t); try await scopes.requireSyncAllowed(t) }
-        return PowerSyncCredentials(endpoint: powerSyncURL, token: token)
+        if let t = await auth.currentTokens() { try await scopes.requireSyncAllowed(t) }   // cheap early refusal
+        let tokens = try await auth.credentials()
+        try await gate(tokens)                                                            // R15: the exact credential
+        return PowerSyncCredentials(endpoint: powerSyncURL, token: tokens.accessToken)
+    }
+
+    /// Observe the scope of, and apply the sync gate to, the exact credential about to be used (R10, R15).
+    private func gate(_ tokens: Tokens) async throws {
+        try await scopes.observeToken(tokens)
+        try await scopes.requireSyncAllowed(tokens)
     }
 
     /// The whole response is validated first (Acknowledgements.validate: protocol 2, structure, count, identities,
@@ -212,7 +224,6 @@ public final class ClockConnector: PowerSyncBackendConnector {
             }
             let payloads = try ops.map { try PayloadJSON.encode($0) }   // fail before any side effect if not representable
             let response = try await send(ops)
-            if let t = await auth.currentTokens() { try await scopes.observeToken(t) }
             let acks: [OpAck]
             do {
                 acks = try Acknowledgements.validate(response, sent: ops.enumerated().map { i, o in
@@ -246,11 +257,11 @@ public final class ClockConnector: PowerSyncBackendConnector {
     /// Returns the WHOLE response; the caller validates it before trusting any result.
     private func send(_ ops: [[String: Any]]) async throws -> [String: Any] {
         let headers = ["X-Clock-Protocol": String(BackendApi.uploadProtocol)]
-        do {
-            return try await api.call("v1/clock/upload", body: ["ops": ops], bearer: try await auth.accessToken(), headers: headers)
-        } catch ClockError.http(401, _) {
-            return try await api.call("v1/clock/upload", body: ["ops": ops], bearer: try await auth.accessToken(forceRefresh: true), headers: headers)
-        }
+        return try await GatedSender(
+            credentials: { force in try await self.auth.credentials(forceRefresh: force) },
+            gate: { tokens in try await self.gate(tokens) },
+            transmit: { access in try await self.api.call("v1/clock/upload", body: ["ops": ops], bearer: access, headers: headers) }
+        ).send()
     }
 
     /// Deterministic id per CRUD entry: a crash between recording and complete() cannot create a second record.
@@ -656,5 +667,25 @@ public struct DeviceStatusReporter: Sendable {
         return DeviceStatus(canRecordPunches: state == ScopeState.active, scopeState: state, phase: phase,
                             observedTenantId: row?[2] ?? nil, observedLocationId: row?[3] ?? nil, pendingUploads: pending,
                             unexportedUnpreservedRecords: unexported, upload: upload, recovery: recovery, requiredAction: action, reason: reason)
+    }
+}
+
+/// R15: every credential that is transmitted has passed the gate first; after HTTP 401 the force-refreshed credential
+/// is gated again before the single retry. The gate receives the same Tokens value whose access token is sent.
+struct GatedSender<R> {
+    let credentials: (Bool) async throws -> Tokens
+    let gate: (Tokens) async throws -> Void
+    let transmit: (String) async throws -> R
+
+    func send() async throws -> R {
+        let first = try await credentials(false)
+        try await gate(first)
+        do {
+            return try await transmit(first.accessToken)
+        } catch ClockError.http(401, _) {
+            let refreshed = try await credentials(true)
+            try await gate(refreshed)            // may throw TenantTransitionIncomplete: nothing is sent
+            return try await transmit(refreshed.accessToken)
+        }
     }
 }

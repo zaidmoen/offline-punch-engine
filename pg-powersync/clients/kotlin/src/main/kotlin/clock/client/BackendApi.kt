@@ -29,8 +29,10 @@ data class TokenScope(val tenantId: String, val locationId: String, val deviceId
 
 /** Thin client for OUR backend API (not PowerSync). HttpURLConnection works unchanged on Android and the JVM. */
 class BackendApi(private val baseUrl: String, private val timeoutMs: Int = 15_000) {
-    fun enroll(code: String, label: String): Tokens =
-        tokens(call("POST", "/v1/auth/enroll", null, JSONObject().put("enrollment_code", code).put("device_label", label)))
+    /** [requestId] identifies this enrollment attempt; resending it after a lost response recovers the same identity. */
+    fun enroll(code: String, label: String, requestId: String): Tokens =
+        tokens(call("POST", "/v1/auth/enroll", null, JSONObject().put("enrollment_code", code).put("device_label", label)
+            .put("enrollment_request_id", requestId)))
 
     fun refresh(refreshToken: String): Tokens =
         tokens(call("POST", "/v1/auth/refresh", null, JSONObject().put("refresh_token", refreshToken)))
@@ -103,8 +105,16 @@ class AuthClient(private val api: BackendApi, private val store: TokenStore, pri
         private set
     private val lock = Any()
 
-    /** Enrolls a NEW device identity and stores its tokens. Use [DeviceReassignment] when the device already holds data. */
-    fun enroll(code: String, label: String): Tokens = api.enroll(code, label).also { store.save(it) }
+    /**
+     * Enrolls a NEW device identity and stores its tokens. Use [DeviceReassignment] when the device already holds data.
+     *
+     * Retry-safe (R4): pass the SAME [requestId] when retrying an attempt whose outcome is unknown (timeout, lost
+     * response, crash). The server then returns the identity that attempt created instead of refusing the spent
+     * code. Persist the id before the first attempt (DeviceReassignment does this in `device_scope`). One enrollment
+     * at a time: concurrent calls are serialized by the same lock as refresh.
+     */
+    fun enroll(code: String, label: String, requestId: String = java.util.UUID.randomUUID().toString()): Tokens =
+        synchronized(lock) { api.enroll(code, label, requestId).also { store.save(it) } }
 
     fun isEnrolled() = store.load() != null
 

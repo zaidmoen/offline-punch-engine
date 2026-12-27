@@ -348,3 +348,31 @@ def test_20_successful_upload_with_capture_behaves_as_before(clocks, db):
     assert clocks.apply_batch(me, [op])[0]["status"] == "DUPLICATE"
     assert len(rows(db, "SELECT 1 FROM outbox WHERE message_code='ACTUAL-CLOCK-APP-SYNC-LAMBDA-001'")) == 1
     assert rows(db, "SELECT 1 FROM punch_review_queue") == []
+
+
+# ------------------------------------------------------------------------------------------- client downgrade (R2)
+def strip_capture(op: dict) -> dict:
+    """What a protocol-1 client sends for a queued protocol-2 op after a client downgrade: same op_id, no capture."""
+    return {k: v for k, v in op.items() if k != "capture"}
+
+
+def test_downgraded_client_retrying_a_committed_op_cannot_create_a_second_effect(clocks, db):
+    """Invariant: after a v2 op committed (response lost) and the client was downgraded, the stripped retry has a
+    different request hash: IDEMPOTENCY_KEY_REUSED, and the committed effect is unchanged."""
+    me = device(db)
+    op = punch(1, capture=capture(me))
+    with pytest.raises(LostResponse):
+        clocks.apply_batch(me, [op], fault="after-commit")
+    before = counts(db)
+    assert clocks.apply_batch(me, [strip_capture(op)])[0]["code"] == "IDEMPOTENCY_KEY_REUSED"
+    assert counts(db) == before and len(rows(db, "SELECT 1 FROM punches")) == 1
+
+
+def test_downgraded_client_sending_a_never_uploaded_op_is_preserved_not_applied(clocks, db):
+    """Invariant: a queued v2 op that a downgraded client sends without its capture scope is preserved for review
+    (CAPTURE_SCOPE_UNKNOWN) under the default policy, never applied on an unproven scope."""
+    me = device(db)
+    stripped = strip_capture(punch(1, capture=capture(me)))
+    res = clocks.apply_batch(me, [stripped])[0]
+    assert (res["status"], res["code"]) == ("QUARANTINED", "CAPTURE_SCOPE_UNKNOWN")
+    assert rows(db, "SELECT 1 FROM punches") == [] and len(review(db, stripped)) == 1

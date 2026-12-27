@@ -51,21 +51,26 @@ class ClockConnector(
      */
     override suspend fun fetchCredentials(): PowerSyncCredentials {
         credentialFetches.incrementAndGet()
-        auth.currentTokens()?.let { scopes.requireSyncAllowed(it) }
-        val token = withContext(Dispatchers.IO) { auth.accessToken() }
-        auth.currentTokens()?.let { scopes.observeToken(it); scopes.requireSyncAllowed(it) }
-        return PowerSyncCredentials(endpoint = powerSyncUrl, token = token)
+        auth.currentTokens()?.let { scopes.requireSyncAllowed(it) }          // cheap early refusal, before any refresh
+        val tokens = withContext(Dispatchers.IO) { auth.credentials() }
+        gate(tokens)                                                         // R15: the exact credential handed over
+        return PowerSyncCredentials(endpoint = powerSyncUrl, token = tokens.accessToken)
+    }
+
+    /** Observe the scope of, and apply the sync gate to, the exact credential about to be used (R10, R15). */
+    private suspend fun gate(tokens: Tokens) {
+        scopes.observeToken(tokens)
+        scopes.requireSyncAllowed(tokens)
     }
 
     override suspend fun uploadData(database: PowerSyncDatabase) {
         val batch = database.getCrudBatch(batchSize) ?: return
         uploadCalls.incrementAndGet()
-        auth.currentTokens()?.let { scopes.requireSyncAllowed(it) }   // R10: no upload with another tenant's identity
+        auth.currentTokens()?.let { scopes.requireSyncAllowed(it) }   // R10 early refusal; send() gates the exact credential
         val (uploadable, unsupported) = batch.crud.partition { it.table == "punches" && it.op == UpdateType.PUT }
         if (uploadable.isNotEmpty()) {
             val ops = uploadable.map(::toOp)
-            val response = withContext(Dispatchers.IO) { send(ops) }
-            auth.currentTokens()?.let { scopes.observeToken(it) }   // a refresh may have revealed a new scope
+            val response = send(ops)
             val acks = try {
                 Acknowledgements.validate(response, ops.mapIndexed { i, o -> SentOp(opIdOf(o), uploadable[i].id) })
             } catch (e: AcknowledgementInvalid) {
@@ -91,14 +96,13 @@ class ClockConnector(
     /** JSON null / missing op_id (a corrupt local row) compares as "", so its INVALID_OP result still matches. */
     private fun opIdOf(o: JSONObject): String = if (o.isNull("op_id")) "" else o.optString("op_id")
 
-    private fun send(ops: List<JSONObject>): JSONObject {
+    private suspend fun send(ops: List<JSONObject>): JSONObject {
         val fault = if (loseNextResponse) "after-commit".also { loseNextResponse = false } else null
-        return try {
-            api.upload(ops, auth.accessToken(), fault)
-        } catch (e: ApiException) {
-            if (e.status != 401) throw e                    // 5xx / 503 database_unavailable: SDK retries later
-            api.upload(ops, auth.accessToken(forceRefresh = true), fault)  // expired/rotated token or new scope: refresh once
-        }
+        return GatedSender(
+            credentials = { force -> withContext(Dispatchers.IO) { auth.credentials(force) } },
+            gate = ::gate,
+            transmit = { accessToken -> withContext(Dispatchers.IO) { api.upload(ops, accessToken, fault) } },
+        ).send()
     }
 
     /** Legacy queued rows (recorded before capture support) have no capture columns: sent without `capture`. */

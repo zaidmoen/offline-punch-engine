@@ -160,9 +160,16 @@ class AuthClient(
     /** Stored tokens without refreshing (may be expired). */
     fun currentTokens(): Tokens? = synchronized(lock) { store.load() }
 
-    fun accessToken(forceRefresh: Boolean = false): String = synchronized(lock) {
+    fun accessToken(forceRefresh: Boolean = false): String = credentials(forceRefresh).accessToken
+
+    /**
+     * R15: the exact token pair whose access token the caller is about to transmit, chosen atomically under the
+     * AuthClient lock (stored, proactively refreshed, or force-refreshed). Callers validate THIS object, never a
+     * separate [currentTokens] read that a concurrent refresh or enrollment may already have replaced.
+     */
+    fun credentials(forceRefresh: Boolean = false): Tokens = synchronized(lock) {
         val current = store.load() ?: throw DeviceUnauthorized("not_enrolled")
-        if (!forceRefresh && current.expiresAt - now() > 60) return current.accessToken
+        if (!forceRefresh && current.expiresAt - now() > 60) return current
         val next = try {
             api.refresh(current.refreshToken)
         } catch (e: ApiException) {
@@ -171,6 +178,6 @@ class AuthClient(
         }
         store.save(next)
         refreshCount++
-        next.accessToken
+        next
     }
 }

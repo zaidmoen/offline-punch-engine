@@ -69,14 +69,16 @@ def auth(settings, db, keys) -> AuthService:
     return AuthService(settings, db, keys)
 
 
-def device(db, tenant="tenant-a", location="loc-a1", enrolled_days_ago: int = 7) -> Identity:
+def device(db, tenant="tenant-a", location="loc-a1", enrolled_days_ago: int = 7, history_complete: bool = True) -> Identity:
     """Registers a device row directly (auth flow is tested separately) and returns its server identity.
     Enrolled a week ago by default, like a real tablet, so ops recorded earlier today are not "older than the
-    device identity" (that restrictive check applies to legacy ops, see domain.scope_decision)."""
+    device identity" (that restrictive check applies to legacy ops, see domain.scope_decision).
+    history_complete=False models a device created before scope tracking existed (R5)."""
     dev = "dev_" + uuid.uuid4().hex[:12]
     with db.connection() as conn:
-        conn.execute("INSERT INTO devices(id, tenant_id, location_id, label, created_at) "
-                     "VALUES (%s,%s,%s,'test', now() - make_interval(days => %s))", (dev, tenant, location, enrolled_days_ago))
+        conn.execute("INSERT INTO devices(id, tenant_id, location_id, label, created_at, scope_history_complete) "
+                     "VALUES (%s,%s,%s,'test', now() - make_interval(days => %s), %s)",
+                     (dev, tenant, location, enrolled_days_ago, history_complete))
     return Identity(tenant, location, dev, uuid.uuid4().hex[:24])
 
 

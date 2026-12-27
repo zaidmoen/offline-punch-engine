@@ -12,6 +12,15 @@ from conftest import device, needs_pg, punch, rows
 pytestmark = needs_pg
 
 
+@pytest.fixture
+def settings(settings):
+    """This suite predates capture metadata and sends protocol-1 (legacy) ops to exercise clock logic, so it runs
+    with the explicit rollout opt-in LEGACY_CAPTURE_POLICY=stable_device on history-complete devices. The default
+    (quarantine) and protocol-2 ops are covered in test_punch_preservation.py (R5)."""
+    from dataclasses import replace
+    return replace(settings, legacy_capture_policy="stable_device")
+
+
 def test_accepted_then_retry_is_duplicate_with_identical_result(clocks, db):
     me = device(db)
     op = punch(1)

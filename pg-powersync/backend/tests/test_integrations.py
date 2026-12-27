@@ -16,6 +16,15 @@ pytestmark = needs_pg
 
 
 @pytest.fixture
+def settings(settings):
+    """This suite predates capture metadata and sends protocol-1 (legacy) ops to exercise clock logic, so it runs
+    with the explicit rollout opt-in LEGACY_CAPTURE_POLICY=stable_device on history-complete devices. The default
+    (quarantine) and protocol-2 ops are covered in test_punch_preservation.py (R5)."""
+    from dataclasses import replace
+    return replace(settings, legacy_capture_policy="stable_device")
+
+
+@pytest.fixture
 def aws(monkeypatch):
     for k, v in {"AWS_ACCESS_KEY_ID": "testing", "AWS_SECRET_ACCESS_KEY": "testing", "AWS_DEFAULT_REGION": "us-east-1"}.items():
         monkeypatch.setenv(k, v)

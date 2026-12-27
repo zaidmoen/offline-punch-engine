@@ -56,7 +56,7 @@ def test_protocol_1_client_sees_permanent_rejected_with_same_record(client, sett
     """Invariant: older clients (which retry unknown statuses forever) see REJECTED (permanent, as before), with
     stored_for_review telling newer tooling the server holds it. Rendering does not change what is stored."""
     t = enroll(client, settings)
-    o = op()
+    o = op(capture={"tenant_id": "tenant-a", "location_id": "loc-a1"})   # stamped; rendering is what differs
     legacy = upload(client, t, [o]).json()["results"][0]
     assert (legacy["status"], legacy["code"], legacy["stored_for_review"]) == ("REJECTED", "EMPLOYEE_NOT_FOUND", True)
     upgraded = upload(client, t, [o], protocol="2").json()["results"][0]          # same op after a client upgrade

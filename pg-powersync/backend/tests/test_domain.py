@@ -116,7 +116,8 @@ def test_scope_decision_never_widens_scope():
     an op is ever applied in."""
     created, now = T0 - timedelta(days=7), T0
     cap = lambda t, l: CaptureContext(tenant_id=t, location_id=l)
-    d = lambda c, changed=None, at=now, policy="stable_device": scope_decision(c, "ta", "l1", created, changed, at, policy, 300)
+    d = lambda c, changed=None, at=now, policy="stable_device", complete=True: scope_decision(
+        c, "ta", "l1", created, changed, at, policy, 300, complete)
     assert d(cap("ta", "l1")) is None
     assert d(cap("ta", "l2")) == SCOPE_MISMATCH
     assert d(cap("tb", "l1")) == CAPTURE_SCOPE_FOREIGN                     # same location id, other tenant
@@ -124,4 +125,7 @@ def test_scope_decision_never_widens_scope():
     assert d(None, changed=now - timedelta(hours=1)) == CAPTURE_SCOPE_UNKNOWN
     assert d(None, at=created - timedelta(days=1)) == CAPTURE_SCOPE_UNKNOWN # older than the device identity
     assert d(None, policy="quarantine") == CAPTURE_SCOPE_UNKNOWN
+    assert d(None, complete=False) == CAPTURE_SCOPE_UNKNOWN                 # R5: pre-migration history unknown
+    assert d(None, policy="anything-else") == CAPTURE_SCOPE_UNKNOWN         # unknown policy fails closed
+    assert scope_decision(None, "ta", "l1", created, None, now, "quarantine", 300) == CAPTURE_SCOPE_UNKNOWN  # defaults
     assert d(cap("ta", "l1"), changed=now - timedelta(hours=1)) is None     # stamped capture decides, not history

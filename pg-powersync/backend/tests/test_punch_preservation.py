@@ -226,51 +226,85 @@ def test_stale_token_after_reassignment_writes_nothing_and_asks_to_retry(clocks,
     assert rows(db, "SELECT 1 FROM processed_ops") == [] and rows(db, "SELECT 1 FROM punch_review_queue") == []
 
 
-# ------------------------------------------------------------------------------------------- legacy ops (13)
-def test_13a_legacy_op_on_never_moved_device_is_applied_as_before(clocks, db):
-    """Invariant: backward compatibility. A queued op without capture metadata from a device whose record has had
-    one scope since before the punch is applied exactly as before Phase 1."""
+# ------------------------------------------------------------------------------------------- legacy ops (13, R5)
+@pytest.fixture
+def opt_in(settings, db):
+    """ClockService with the explicit, time-boxed rollout opt-in LEGACY_CAPTURE_POLICY=stable_device."""
+    from dataclasses import replace
+    from clockapi.clocks import ClockService
+    return ClockService(replace(settings, legacy_capture_policy="stable_device"), db)
+
+
+def test_13a_legacy_op_is_quarantined_by_default(clocks, db):
+    """Invariant (R5): with the default policy an op without capture metadata is preserved, never applied, even on a
+    device with a complete and unchanged scope history."""
     me = device(db)
-    res = clocks.apply_batch(me, [punch(1)])[0]
-    assert res["status"] == "ACCEPTED"
+    op = punch(1)
+    res = clocks.apply_batch(me, [op])[0]
+    assert (res["status"], res["code"]) == ("QUARANTINED", "CAPTURE_SCOPE_UNKNOWN")
+    assert review(db, op)[0]["capture_location_id"] is None and rows(db, "SELECT 1 FROM punches") == []
 
 
-def test_13b_legacy_op_after_scope_change_is_preserved_not_inferred(clocks, db):
+def test_13b_opt_in_applies_legacy_op_only_with_complete_unchanged_history(opt_in, db):
+    """Invariant: the opt-in applies a legacy op only for a device created under scope tracking that never moved."""
+    me = device(db)
+    assert opt_in.apply_batch(me, [punch(1)])[0]["status"] == "ACCEPTED"
+
+
+def test_13c_pre_migration_device_is_not_trusted_by_the_opt_in(opt_in, db):
+    """Invariant (R5): NULL scope_changed_at on a device whose history predates tracking proves nothing."""
+    me = device(db, history_complete=False)
+    assert rows(db, "SELECT scope_changed_at FROM devices WHERE id=%s", me.device_id)[0]["scope_changed_at"] is None
+    assert opt_in.apply_batch(me, [punch(1)])[0]["code"] == "CAPTURE_SCOPE_UNKNOWN"
+
+
+def test_13d_legacy_op_after_scope_change_is_preserved_not_inferred(opt_in, db):
     """Invariant: the historical location of a legacy op is never inferred from the token issued after a move."""
     me = device(db, location="loc-a1")
     moved = move_device(db, me, "loc-a2")
     op = punch(1, "e103")                                          # e103 exists at loc-a2
-    res = clocks.apply_batch(moved, [op])[0]
+    res = opt_in.apply_batch(moved, [op])[0]
     assert (res["status"], res["code"]) == ("QUARANTINED", "CAPTURE_SCOPE_UNKNOWN")
     (rec,) = review(db, op)
     assert rec["capture_location_id"] is None and rec["upload_location_id"] == "loc-a2"
 
 
-def test_13c_legacy_op_older_than_the_device_identity_is_preserved(clocks, db):
-    """Invariant: a legacy op claiming to predate this device identity (re-enrollment without clearing) is not
-    attributed to the new identity's scope."""
+def test_13e_reenrollment_with_pending_legacy_ops_is_preserved(opt_in, db):
+    """Invariant: a legacy op claiming to predate the (new) device identity, i.e. queued before a re-enrollment
+    without clearing, is not attributed to the new identity's scope (restrictive device-time check only)."""
     me = device(db, enrolled_days_ago=0)
     op = punch(1, at=datetime.now(timezone.utc) - timedelta(days=2))
-    assert clocks.apply_batch(me, [op])[0]["code"] == "CAPTURE_SCOPE_UNKNOWN"
+    assert opt_in.apply_batch(me, [op])[0]["code"] == "CAPTURE_SCOPE_UNKNOWN"
 
 
-def test_13d_quarantine_policy_preserves_every_legacy_op(settings, db):
-    """Invariant: once all clients send capture metadata, LEGACY_CAPTURE_POLICY=quarantine closes the legacy path."""
-    from dataclasses import replace
-    from clockapi.clocks import ClockService
-    strict = ClockService(replace(settings, legacy_capture_policy="quarantine"), db)
-    me = device(db)
-    assert strict.apply_batch(me, [punch(1)])[0]["code"] == "CAPTURE_SCOPE_UNKNOWN"
-    assert strict.apply_batch(me, [punch(2, capture=capture(me))])[0]["status"] == "ACCEPTED"
+def test_13f_stamped_ops_are_unaffected_by_the_legacy_policy(clocks, db):
+    """Invariant: protocol-2 ops (capture present) are decided by their capture scope under either policy."""
+    me = device(db, history_complete=False)
+    assert clocks.apply_batch(me, [punch(1, capture=capture(me))])[0]["status"] == "ACCEPTED"
 
 
-def test_13e_retry_of_op_committed_before_the_upgrade_still_replays(clocks, db):
+def test_13g_retry_of_op_committed_before_the_upgrade_still_replays(opt_in, db):
     """Invariant: request hashes of legacy ops are unchanged, so a lost-response retry spanning the upgrade is a
     DUPLICATE, not IDEMPOTENCY_KEY_REUSED. (The hash itself is pinned in test_domain.)"""
     me = device(db)
     op = punch(1)
-    first = clocks.apply_batch(me, [op])[0]
-    assert clocks.apply_batch(me, [op])[0] == {**first, "status": "DUPLICATE"}
+    first = opt_in.apply_batch(me, [op])[0]
+    assert opt_in.apply_batch(me, [op])[0] == {**first, "status": "DUPLICATE"}
+
+
+def test_13h_migration_marks_preexisting_devices_history_unknown(db):
+    """Invariant (migration): re-applying the schema to a database whose devices predate the column marks those
+    devices history-incomplete, while devices created afterwards default to complete; re-running changes nothing."""
+    from clockapi.db import apply_schema
+    from conftest import TEST_DB
+    old = device(db)
+    with db.connection() as conn:
+        conn.execute("ALTER TABLE devices DROP COLUMN scope_history_complete")   # simulate the pre-1.1 schema
+    apply_schema(TEST_DB)
+    new = device(db)
+    apply_schema(TEST_DB)                                                        # idempotent re-run
+    got = {r["id"]: r["scope_history_complete"] for r in rows(db, "SELECT id, scope_history_complete FROM devices")}
+    assert got[old.device_id] is False and got[new.device_id] is True
 
 
 # ------------------------------------------------------------------------------------------- isolation / existing path

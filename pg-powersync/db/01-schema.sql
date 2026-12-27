@@ -232,3 +232,8 @@ CREATE INDEX IF NOT EXISTS punch_review_queue_open
 -- no-op (the column exists, the default is already TRUE), so devices created later are never downgraded.
 ALTER TABLE devices ADD COLUMN IF NOT EXISTS scope_history_complete boolean NOT NULL DEFAULT false;
 ALTER TABLE devices ALTER COLUMN scope_history_complete SET DEFAULT true;
+
+-- ------------------------------------------------------------------ Phase 1.1 (R4): recoverable enrollment
+-- The client-generated id of the request that consumed the code. Lets the SAME request recover a response lost
+-- after commit (same device identity, fresh secret) without making the code reusable by any other request.
+ALTER TABLE enrollment_codes ADD COLUMN IF NOT EXISTS request_id text;
